@@ -1,0 +1,3 @@
+body { font-family: system-ui, sans-serif; max-width: 32rem; margin: 4rem auto; padding: 0 1rem; }
+button { font: inherit; padding: 0.5rem 1rem; margin-right: 0.5rem; }
+.error { color: #b00020; }
