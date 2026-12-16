@@ -1,0 +1,1 @@
+(cd agent && npm test --silent && npm run -s typecheck) && (cd web && npx tsc --noEmit)

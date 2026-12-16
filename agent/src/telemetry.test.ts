@@ -18,8 +18,8 @@ const summaryOf = (logger: ReturnType<typeof setup>['logger']) =>
   logger.info.mock.calls.find(([, m]) => m === 'call summary')?.[0];
 
 test('reads the SDK-measured latency of an assistant reply, in ms', () => {
-  const m = msg('assistant', { e2eLatency: 0.8123, endOfTurnDelay: 0.3, llmNodeTtft: 0.25, ttsNodeTtfb: 0.12 });
-  expect(turnLatency(m)).toEqual({ e2eMs: 812, eouMs: 300, llmTtftMs: 250, ttsTtfbMs: 120 });
+  const m = msg('assistant', { e2eLatency: 0.8123, llmNodeTtft: 0.25, ttsNodeTtfb: 0.12 });
+  expect(turnLatency(m, 0.3)).toEqual({ e2eMs: 812, eouMs: 300, llmTtftMs: 250, ttsTtfbMs: 120 });
 });
 
 test('ignores user messages, handoffs and replies with no e2e latency (the say() greeting)', () => {
@@ -56,6 +56,48 @@ test('logs each turn, warns on slow turns, and summarizes the call on close', ()
     closeReason: 'participant_disconnected', durationS: 65,
     usage: [{ type: 'tts_usage', charactersCount: 42 }],
   });
+});
+
+// As the SDK builds it: epoch seconds, and e2eLatency = reply.startedSpeakingAt - user.stoppedSpeakingAt.
+const reply = (stoppedSpeakingAt: number, startedSpeakingAt: number) =>
+  msg('assistant', { startedSpeakingAt, e2eLatency: startedSpeakingAt - stoppedSpeakingAt });
+
+test("a reply's turn log carries the endOfTurnDelay of the user message before it", () => {
+  const { session, logger } = setup();
+  const stopped = 1_797_400_000_123 / 1000;
+  session.emit(E.ConversationItemAdded, { item: msg('user', { stoppedSpeakingAt: stopped, endOfTurnDelay: 0.3 }) });
+  session.emit(E.ConversationItemAdded, { item: reply(stopped, 1_797_400_000_523 / 1000) });
+
+  expect(logger.info).toHaveBeenCalledWith(expect.objectContaining({ e2eMs: 400, eouMs: 300 }), 'turn');
+});
+
+test('a later user message without endOfTurnDelay does not reuse the earlier wait', () => {
+  const { session, logger } = setup();
+  const stopped = 1_797_400_000_123 / 1000;
+  session.emit(E.ConversationItemAdded, { item: msg('user', { stoppedSpeakingAt: stopped, endOfTurnDelay: 0.3 }) });
+  session.emit(E.ConversationItemAdded, { item: reply(stopped, 1_797_400_000_523 / 1000) });
+  session.emit(E.ConversationItemAdded, { item: msg('user', {}) });
+  session.emit(E.ConversationItemAdded, { item: reply(1_797_400_007_257 / 1000, 1_797_400_007_757 / 1000) });
+
+  const turns = logger.info.mock.calls.filter(([, m]) => m === 'turn').map(([fields]) => fields);
+  expect(turns).toHaveLength(2);
+  expect(turns[1]).toMatchObject({ e2eMs: 500 });
+  expect(turns[1].eouMs).toBeUndefined();
+});
+
+test.each<[string, Record<string, number>]>([
+  ['with its own timing', { stoppedSpeakingAt: 1_797_400_003_641 / 1000, endOfTurnDelay: 1.1 }],
+  ['with no timing', {}],
+])("a newer user message %s, arriving before an older reply, does not replace that reply's wait", (_, newer) => {
+  const { session, logger } = setup();
+  const stopped = 1_797_400_000_123 / 1000;
+  session.emit(E.ConversationItemAdded, { item: msg('user', { stoppedSpeakingAt: stopped, endOfTurnDelay: 0.3 }) });
+  session.emit(E.ConversationItemAdded, { item: msg('user', newer) });
+  session.emit(E.ConversationItemAdded, { item: reply(stopped, 1_797_400_002_833 / 1000) });
+
+  const turns = logger.info.mock.calls.filter(([, m]) => m === 'turn').map(([fields]) => fields);
+  expect(turns).toHaveLength(1);
+  expect(turns[0]).toMatchObject({ e2eMs: 2710, eouMs: 300 });
 });
 
 test('an unrecoverable error and an error close are logged as errors', () => {
