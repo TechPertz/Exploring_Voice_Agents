@@ -12,13 +12,13 @@ const E = voice.AgentSessionEventTypes;
 const message = (e: voice.ErrorEvent['error']) => ('error' in e ? e.error.message : e.message);
 const ms = (s: number | undefined) => (s === undefined ? undefined : Math.round(s * 1000));
 
-// The SDK measures each reply on the message itself. e2e = user stopped speaking → agent audio started.
+// The SDK measures the end-of-turn wait on the user's message and the rest on the reply. e2e = user stopped speaking → agent audio started.
 // Stages overlap (preemptive generation starts the LLM before end-of-turn), so they don't sum to e2e.
-export function turnLatency(item: ChatMessage | AgentHandoffItem): TurnLatency | undefined {
+export function turnLatency(item: ChatMessage | AgentHandoffItem, eouDelayS?: number): TurnLatency | undefined {
   if (item.type !== 'message' || item.role !== 'assistant') return;
   const m = item.metrics;
   if (m.e2eLatency === undefined) return;
-  return { e2eMs: Math.round(m.e2eLatency * 1000), eouMs: ms(m.endOfTurnDelay), llmTtftMs: ms(m.llmNodeTtft), ttsTtfbMs: ms(m.ttsNodeTtfb) };
+  return { e2eMs: Math.round(m.e2eLatency * 1000), eouMs: ms(eouDelayS), llmTtftMs: ms(m.llmNodeTtft), ttsTtfbMs: ms(m.ttsNodeTtfb) };
 }
 
 // Nearest-rank percentile; 0 for an empty list.
@@ -34,10 +34,16 @@ export function observeCall(session: voice.AgentSession, logger: Logger, now = D
   const e2eMs: number[] = [];
   const counts = { interrupted: 0, falseInterruptions: 0, transcriptionTimeouts: 0, errors: 0 };
   let usage: AgentSessionUsage['modelUsage'] = [];
+  // Keyed by when the user stopped speaking: a newer user message can arrive before an older reply.
+  const eouByStop = new Map<number, number | undefined>();
 
   session.on(E.ConversationItemAdded, ({ item }) => {
     if (item.type === 'message' && item.role === 'assistant' && item.interrupted) counts.interrupted++;
-    const t = turnLatency(item);
+    const m = item.type === 'message' ? item.metrics : undefined;
+    if (item.type === 'message' && item.role === 'user' && m?.stoppedSpeakingAt !== undefined) eouByStop.set(m.stoppedSpeakingAt, m.endOfTurnDelay);
+    // The SDK computes e2eLatency as reply start minus user stop, so this gives back that exact stop time.
+    const stoppedAt = m?.startedSpeakingAt !== undefined && m.e2eLatency !== undefined ? m.startedSpeakingAt - m.e2eLatency : undefined;
+    const t = turnLatency(item, stoppedAt === undefined ? undefined : eouByStop.get(stoppedAt));
     if (!t) return;
     e2eMs.push(t.e2eMs);
     logger.info(t, 'turn');
