@@ -1,4 +1,4 @@
-import { voice } from '@livekit/agents';
+import { type Tagger, voice } from '@livekit/agents';
 import { GOODBYE, STILL_THERE } from './prompt.ts';
 
 const E = voice.AgentSessionEventTypes;
@@ -9,13 +9,15 @@ export const CHECK_IN_WAIT_MS = 20_000;
 
 // Ends calls nobody is on and calls that run too long, politely and exactly once.
 // The SDK marks the user 'away' after 15 s of mutual silence (userAwayTimeout).
-export function guardCall(session: voice.AgentSession, maxCallMs: number): void {
+export function guardCall(session: voice.AgentSession, maxCallMs: number, tagger: Tagger): void {
   let awayTimer: ReturnType<typeof setTimeout> | undefined;
   let done = false;
 
   const end = async (reason: keyof typeof GOODBYE) => {
     if (done) return;
     done = true;
+    // Set before the goodbye: a buyer who closes the page during it must not turn this into a success.
+    tagger.fail(reason);
     clearTimeout(timer);
     clearTimeout(awayTimer);
     try {

@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { expect, test, vi } from 'vitest';
-import { type ChatMessage, voice } from '@livekit/agents';
+import { type ChatMessage, Tagger, voice } from '@livekit/agents';
 import { SLOW_TURN_MS, observeCall, percentile, turnLatency } from './telemetry.ts';
 
 const E = voice.AgentSessionEventTypes;
@@ -10,9 +10,10 @@ const msg = (role: string, metrics: Record<string, number>, interrupted = false)
 function setup() {
   const session = new EventEmitter();
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+  const tagger = new Tagger();
   let t = 1_000;
-  observeCall(session as unknown as voice.AgentSession, logger, () => t);
-  return { session, logger, advance: (ms: number) => (t += ms) };
+  observeCall(session as unknown as voice.AgentSession, logger, tagger, () => t);
+  return { session, logger, tagger, advance: (ms: number) => (t += ms) };
 }
 const summaryOf = (logger: ReturnType<typeof setup>['logger']) =>
   logger.info.mock.calls.find(([, m]) => m === 'call summary')?.[0];
@@ -108,4 +109,61 @@ test('an unrecoverable error and an error close are logged as errors', () => {
   expect(logger.error).toHaveBeenCalledWith(expect.objectContaining({ source: 'tts_error', recoverable: false }), 'provider error');
   expect(logger.error).toHaveBeenCalledWith(expect.objectContaining({ reason: 'error', err: 'down' }), 'session closed with error');
   expect(summaryOf(logger)).toMatchObject({ turns: 0, errors: 1, closeReason: 'error' });
+});
+
+test('close with participant_disconnected tags the call lk.success with that reason', () => {
+  const { session, tagger } = setup();
+  session.emit(E.Close, voice.createCloseEvent(voice.CloseReason.PARTICIPANT_DISCONNECTED));
+
+  expect(tagger.tags).toEqual(new Set(['lk.success']));
+  expect(tagger.outcomeReason).toBe('participant_disconnected');
+});
+
+// user_away and max_duration are the guard's own shutdown reasons; the others are the SDK's.
+test.each<voice.ShutdownReason>(['user_away', 'max_duration', voice.CloseReason.ERROR, voice.CloseReason.JOB_SHUTDOWN])(
+  'close with %s tags the call lk.fail with that reason',
+  (reason) => {
+    const { session, tagger } = setup();
+    const error =
+      reason === voice.CloseReason.ERROR
+        ? ({ type: 'tts_error', label: 'cartesia', recoverable: false, error: new Error('down') } as unknown as voice.CloseEvent['error'])
+        : null;
+    session.emit(E.Close, voice.createCloseEvent(reason, error));
+
+    expect(tagger.tags).toEqual(new Set(['lk.fail']));
+    expect(tagger.outcomeReason).toBe(reason);
+  },
+);
+
+test('a turn of exactly SLOW_TURN_MS adds no tag; one over it adds slow_turn', () => {
+  const { session, tagger } = setup();
+  session.emit(E.ConversationItemAdded, { item: msg('assistant', { e2eLatency: SLOW_TURN_MS / 1000 }) });
+  expect(tagger.tags).toEqual(new Set());
+
+  session.emit(E.ConversationItemAdded, { item: msg('assistant', { e2eLatency: (SLOW_TURN_MS + 1) / 1000 }) });
+  expect(tagger.tags).toEqual(new Set(['slow_turn']));
+});
+
+test('a transcription timeout adds stt_no_text', () => {
+  const { session, tagger } = setup();
+  session.emit(E.UserTranscriptionTimeout, voice.createUserTranscriptionTimeoutEvent({ speechDuration: 800, vadSpeechStartedAt: 1_797_400_000_123 }));
+
+  expect(tagger.tags).toEqual(new Set(['stt_no_text']));
+});
+
+test('a recovered provider error adds provider_error and the call is still lk.success', () => {
+  const { session, tagger } = setup();
+  session.emit(E.Error, voice.createErrorEvent({ type: 'llm_error', timestamp: 1_797_400_000_123, label: 'openai', error: new Error('429'), recoverable: true }));
+  session.emit(E.Close, voice.createCloseEvent(voice.CloseReason.PARTICIPANT_DISCONNECTED));
+
+  expect(tagger.tags).toEqual(new Set(['provider_error', 'lk.success']));
+  expect(tagger.outcomeReason).toBe('participant_disconnected');
+});
+
+test('a clean call (one fast turn, then participant_disconnected) has exactly the tag lk.success', () => {
+  const { session, tagger } = setup();
+  session.emit(E.ConversationItemAdded, { item: msg('assistant', { e2eLatency: 0.4 }) });
+  session.emit(E.Close, voice.createCloseEvent(voice.CloseReason.PARTICIPANT_DISCONNECTED));
+
+  expect(tagger.tags).toEqual(new Set(['lk.success']));
 });

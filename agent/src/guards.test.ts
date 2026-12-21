@@ -1,8 +1,9 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { voice } from '@livekit/agents';
+import { Tagger, voice } from '@livekit/agents';
 import { CHECK_IN_WAIT_MS, guardCall } from './guards.ts';
 import { GOODBYE, STILL_THERE } from './prompt.ts';
+import { observeCall } from './telemetry.ts';
 
 const E = voice.AgentSessionEventTypes;
 const MAX_MS = 60_000;
@@ -13,11 +14,16 @@ function setup() {
     generateReply: vi.fn(),
     shutdown: vi.fn(),
   });
-  guardCall(session as unknown as voice.AgentSession, MAX_MS);
+  const tagger = new Tagger();
+  guardCall(session as unknown as voice.AgentSession, MAX_MS, tagger);
   const user = (newState: string) => session.emit(E.UserStateChanged, { newState });
   const ended = () => session.shutdown.mock.calls.map(([o]) => o.reason);
-  return { session, ended, user };
+  return { session, tagger, ended, user };
 }
+
+// A goodbye that never finishes playing, so the call stays in the window before shutdown().
+const keepGoodbyePlaying = (session: ReturnType<typeof setup>['session']) =>
+  session.say.mockImplementation(() => ({ waitForPlayout: () => new Promise<void>(() => {}) }));
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
@@ -85,4 +91,44 @@ test('still ends the call if say() throws because the session is already closing
   user('away');
   await vi.advanceTimersByTimeAsync(CHECK_IN_WAIT_MS);
   expect(ended()).toEqual(['user_away']);
+});
+
+test('at the duration cap the call is already lk.fail max_duration while the goodbye is still playing', async () => {
+  const { session, tagger, ended } = setup();
+  keepGoodbyePlaying(session);
+  await vi.advanceTimersByTimeAsync(MAX_MS - 1);
+  expect(tagger.tags).toEqual(new Set());
+  await vi.advanceTimersByTimeAsync(1);
+
+  expect(session.say).toHaveBeenCalledWith(GOODBYE.max_duration, { allowInterruptions: false });
+  expect(ended()).toEqual([]);
+  expect(tagger.tags).toEqual(new Set(['lk.fail']));
+  expect(tagger.outcomeReason).toBe('max_duration');
+});
+
+test('after silence the call is already lk.fail user_away while the goodbye is still playing', async () => {
+  const { session, tagger, ended, user } = setup();
+  keepGoodbyePlaying(session);
+  user('away');
+  expect(tagger.tags).toEqual(new Set()); // the check-in alone is not a failure
+  await vi.advanceTimersByTimeAsync(CHECK_IN_WAIT_MS);
+
+  expect(session.say).toHaveBeenCalledWith(GOODBYE.user_away, { allowInterruptions: false });
+  expect(ended()).toEqual([]);
+  expect(tagger.tags).toEqual(new Set(['lk.fail']));
+  expect(tagger.outcomeReason).toBe('user_away');
+});
+
+test('with observeCall and guardCall on one session, the buyer closing the page during the cap goodbye leaves it lk.fail max_duration', async () => {
+  const { session, tagger, ended } = setup();
+  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+  observeCall(session as unknown as voice.AgentSession, logger, tagger);
+  keepGoodbyePlaying(session);
+  await vi.advanceTimersByTimeAsync(MAX_MS);
+  expect(session.say).toHaveBeenCalledWith(GOODBYE.max_duration, { allowInterruptions: false });
+  expect(ended()).toEqual([]);
+  session.emit(E.Close, voice.createCloseEvent(voice.CloseReason.PARTICIPANT_DISCONNECTED));
+
+  expect(tagger.tags).toEqual(new Set(['lk.fail']));
+  expect(tagger.outcomeReason).toBe('max_duration');
 });
