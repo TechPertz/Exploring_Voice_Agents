@@ -1,4 +1,4 @@
-import { type AgentHandoffItem, type AgentSessionUsage, type ChatMessage, voice } from '@livekit/agents';
+import { type AgentHandoffItem, type AgentSessionUsage, type ChatMessage, type Tagger, voice } from '@livekit/agents';
 
 export type TurnLatency = { e2eMs: number; eouMs?: number; llmTtftMs?: number; ttsTtfbMs?: number };
 type LogFn = (obj: object, msg: string) => void;
@@ -29,7 +29,7 @@ export function percentile(values: number[], p: number): number {
 }
 
 // One structured log line per notable event, and one `call summary` line when the session closes.
-export function observeCall(session: voice.AgentSession, logger: Logger, now = Date.now): void {
+export function observeCall(session: voice.AgentSession, logger: Logger, tagger: Tagger, now = Date.now): void {
   const startedAt = now();
   const e2eMs: number[] = [];
   const counts = { interrupted: 0, falseInterruptions: 0, transcriptionTimeouts: 0, errors: 0 };
@@ -47,7 +47,10 @@ export function observeCall(session: voice.AgentSession, logger: Logger, now = D
     if (!t) return;
     e2eMs.push(t.e2eMs);
     logger.info(t, 'turn');
-    if (t.e2eMs > SLOW_TURN_MS) logger.warn(t, 'slow turn');
+    if (t.e2eMs > SLOW_TURN_MS) {
+      logger.warn(t, 'slow turn');
+      tagger.add('slow_turn');
+    }
   });
   session.on(E.AgentFalseInterruption, ({ resumed }) => {
     counts.falseInterruptions++;
@@ -55,16 +58,20 @@ export function observeCall(session: voice.AgentSession, logger: Logger, now = D
   });
   session.on(E.UserTranscriptionTimeout, ({ speechDuration }) => {
     counts.transcriptionTimeouts++;
+    tagger.add('stt_no_text');
     logger.warn({ speechDuration }, 'heard speech but STT returned no transcript');
   });
   session.on(E.Error, ({ error }) => {
     counts.errors++;
+    tagger.add('provider_error');
     const fields = { source: error.type, label: error.label, recoverable: error.recoverable, err: message(error) };
     logger[error.recoverable ? 'warn' : 'error'](fields, 'provider error');
   });
   session.on(E.SessionUsageUpdated, (ev) => (usage = ev.usage.modelUsage));
   session.on(E.Close, ({ reason, error }) => {
     if (error) logger.error({ reason, err: message(error) }, 'session closed with error');
+    // A guard that hung up has already set the outcome; keep its reason.
+    if (!tagger.outcomeReason) tagger[reason === voice.CloseReason.PARTICIPANT_DISCONNECTED ? 'success' : 'fail'](reason);
     logger.info(
       {
         turns: e2eMs.length,

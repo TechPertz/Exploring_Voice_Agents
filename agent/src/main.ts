@@ -17,8 +17,8 @@ export default defineAgent({
       transcriptionTimeout: 3000, // speech heard but no transcript within 3 s → counted as an STT failure
     });
 
-    observeCall(session, log().child({ room: ctx.room.name }));
-    guardCall(session, MAX_CALL_MS);
+    observeCall(session, log().child({ room: ctx.room.name }), ctx.tagger);
+    guardCall(session, MAX_CALL_MS, ctx.tagger);
     // A closed session (error, user left, guard) must end the job, or the agent sits silent in the room.
     session.on(voice.AgentSessionEventTypes.Close, ({ reason }) => ctx.shutdown(reason));
 
