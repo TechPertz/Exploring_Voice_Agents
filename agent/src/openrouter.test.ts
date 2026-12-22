@@ -1,0 +1,219 @@
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { type Message, type Tool, chat } from './openrouter.ts';
+
+// No network: global fetch is replaced, and replies are real Response objects in OpenRouter's shape.
+const fetchMock = vi.fn<typeof fetch>();
+
+beforeEach(() => {
+  vi.stubEnv('OPENROUTER_API_KEY', 'sk-or-test');
+  vi.stubGlobal('fetch', fetchMock);
+});
+afterEach(() => {
+  fetchMock.mockReset();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+
+const PRICE = { prompt: 0.2, completion: 0.8 };
+const ASK: Message[] = [{ role: 'user', content: 'What is Zorbdesk?' }];
+const USAGE = { prompt_tokens: 1000, completion_tokens: 500, total_tokens: 1500, cost: 0.000123 };
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const completion = (message: object, usage?: object) => ({
+  id: 'gen-1',
+  object: 'chat.completion',
+  created: 1_797_400_000,
+  model: 'fake/model',
+  choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', ...message } }],
+  ...(usage && { usage }),
+});
+const ok = (content = 'A help desk.', usage: object | undefined = USAGE) => json(completion({ content }, usage));
+const fail = (status: number, message: string) => json({ error: { code: status, message } }, status);
+
+// The replies are handed out in order; a fresh Response each time, because a body can be read once.
+const reply = (...replies: (() => Response)[]) => {
+  for (const r of replies) fetchMock.mockImplementationOnce(async () => r());
+  fetchMock.mockImplementation(async () => {
+    throw new Error('more requests than the test expected');
+  });
+};
+
+// Whatever form fetch was called in, read it back as the request the server would get.
+const sent = async (i = 0) => {
+  const [input, init] = fetchMock.mock.calls[i]!;
+  const req = new Request(input, init);
+  return { req, body: (await req.json()) as Record<string, any> };
+};
+
+describe('request carries max_price, require_parameters and tools', () => {
+  const tools: Tool[] = [
+    {
+      type: 'function',
+      function: {
+        name: 'open',
+        description: 'Open a page',
+        parameters: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] },
+      },
+    },
+  ];
+  const call = { id: 'call_1', type: 'function' as const, function: { name: 'open', arguments: '{"url":"https://zorbdesk.example/"}' } };
+
+  test('with tools and a tool exchange in the history', async () => {
+    const history: Message[] = [
+      { role: 'system', content: 'Learn the product.' },
+      { role: 'user', content: 'Start.' },
+      { role: 'assistant', content: null, tool_calls: [call] },
+      { role: 'tool', tool_call_id: 'call_1', content: 'Zorbdesk home' },
+    ];
+    reply(() => ok());
+
+    await chat('fake/model', history, PRICE, tools);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const { req, body } = await sent();
+    expect(req.url).toBe('https://openrouter.ai/api/v1/chat/completions');
+    expect(req.method).toBe('POST');
+    expect(req.headers.get('authorization')).toBe('Bearer sk-or-test');
+    expect(req.headers.get('content-type')).toContain('application/json');
+    expect(body.model).toBe('fake/model');
+    expect(body.messages).toEqual(history);
+    expect(body.tools).toEqual(tools);
+    expect(body.provider.require_parameters).toBe(true);
+    // The API takes a price per million tokens as a number or a numeric string.
+    expect(Number(body.provider.max_price.prompt)).toBe(0.2);
+    expect(Number(body.provider.max_price.completion)).toBe(0.8);
+  });
+
+  test("without tools none are sent, and the caller's ceiling is used", async () => {
+    reply(() => ok());
+
+    await chat('openai/gpt-4.1-mini', ASK, { prompt: 0.4, completion: 1.6 });
+
+    const { body } = await sent();
+    expect(body.model).toBe('openai/gpt-4.1-mini');
+    expect(body).not.toHaveProperty('tools');
+    expect(body.provider.require_parameters).toBe(true);
+    expect(Number(body.provider.max_price.prompt)).toBe(0.4);
+    expect(Number(body.provider.max_price.completion)).toBe(1.6);
+  });
+
+  test("returns the model's text", async () => {
+    reply(() => ok('A help desk.'));
+
+    const { message } = await chat('fake/model', ASK, PRICE);
+
+    expect(message).toMatchObject({ role: 'assistant', content: 'A help desk.' });
+  });
+
+  test('a tool call with no text is a reply, not an empty one', async () => {
+    reply(() => json(completion({ content: null, refusal: null, tool_calls: [call] }, USAGE)));
+
+    const { message } = await chat('fake/model', ASK, PRICE, tools);
+
+    expect(message).toMatchObject({ role: 'assistant', tool_calls: [call] });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("HTTP error and empty reply throw with the server's message", () => {
+  test.each([
+    [400, 'tools.0.function.name: invalid characters'],
+    [401, 'No auth credentials found'],
+    [404, 'No endpoints found that can handle the requested parameters.'],
+  ])('HTTP %i', async (status, text) => {
+    reply(() => fail(status, text));
+
+    await expect(chat('fake/model', ASK, PRICE)).rejects.toThrow(text);
+  });
+
+  test('an error page that is not JSON keeps its text', async () => {
+    const gateway = () => new Response('upstream connect error', { status: 502 });
+    reply(gateway, gateway);
+
+    await expect(chat('fake/model', ASK, PRICE)).rejects.toThrow('upstream connect error');
+  });
+
+  test('HTTP 200 that carries an error instead of a choice', async () => {
+    const broken = () => json({ error: { code: 502, message: 'Provider returned error' } });
+    reply(broken, broken);
+
+    await expect(chat('fake/model', ASK, PRICE)).rejects.toThrow('Provider returned error');
+  });
+
+  test.each<[string, object]>([
+    ['no choices', { ...completion({}, USAGE), choices: [] }],
+    ['null content', completion({ content: null }, USAGE)],
+    ['empty text', completion({ content: '' }, USAGE)],
+  ])('a reply with %s', async (_, body) => {
+    reply(() => json(body), () => json(body));
+
+    await expect(chat('fake/model', ASK, PRICE)).rejects.toThrow(/empty/i);
+  });
+});
+
+describe('one retry on 429, 5xx and empty reply, not on 400', () => {
+  const retried: [string, () => Response][] = [
+    ['429', () => fail(429, 'Rate limit exceeded')],
+    ['500', () => fail(500, 'Internal Server Error')],
+    ['503', () => fail(503, 'No provider available')],
+    ['an empty reply', () => json(completion({ content: '' }, USAGE))],
+  ];
+
+  test.each(retried)('%s then a good reply succeeds', async (_, first) => {
+    reply(first, () => ok('Second try.'));
+
+    const { message } = await chat('fake/model', ASK, PRICE);
+
+    expect(message.content).toBe('Second try.');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect((await sent(1)).body).toEqual((await sent(0)).body);
+  });
+
+  test('a second failure is thrown, with its own message, and there is no third request', async () => {
+    reply(
+      () => fail(429, 'Rate limit exceeded'),
+      () => fail(503, 'No provider available'),
+      () => ok('Too late.'),
+    );
+
+    await expect(chat('fake/model', ASK, PRICE)).rejects.toThrow('No provider available');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  test('400 is not retried', async () => {
+    reply(
+      () => fail(400, 'Invalid request parameters'),
+      () => ok('Should not be asked.'),
+    );
+
+    await expect(chat('fake/model', ASK, PRICE)).rejects.toThrow('Invalid request parameters');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('costUsd from usage, and from tokens times the ceiling when absent', () => {
+  // 1000 prompt tokens at $0.20 and 500 completion tokens at $0.80, both per million.
+  const AT_CEILING = 0.0006;
+
+  test('the cost in usage wins', async () => {
+    reply(() => ok('Hi.', USAGE));
+
+    expect((await chat('fake/model', ASK, PRICE)).costUsd).toBe(0.000123);
+  });
+
+  test('a cost of zero is a cost, not a missing one', async () => {
+    reply(() => ok('Hi.', { ...USAGE, cost: 0 }));
+
+    expect((await chat('fake/model', ASK, PRICE)).costUsd).toBe(0);
+  });
+
+  test.each<[string, object]>([
+    ['left out', { prompt_tokens: 1000, completion_tokens: 500, total_tokens: 1500 }],
+    ['null', { ...USAGE, cost: null }],
+  ])('cost %s', async (_, usage) => {
+    reply(() => ok('Hi.', usage));
+
+    expect((await chat('fake/model', ASK, PRICE)).costUsd).toBeCloseTo(AT_CEILING, 10);
+  });
+});

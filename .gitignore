@@ -9,3 +9,10 @@ next-env.d.ts
 # job files (.work/verify is shared: the Stop hook runs it)
 .work/*
 !.work/verify
+
+# learned product memories
+agent/memory/
+
+# local tool files
+.claude/
+skills-lock.json
