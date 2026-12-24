@@ -34,6 +34,14 @@ const wikipedia = memory('wikipedia', 'Wikipedia is a free online encyclopedia t
   ['Edit a page', ['Open the article', 'Click Edit', 'Change the text', 'Click Publish changes']],
 ]);
 
+// The same card with and without one made-up fact: only the first may answer, so the answer came from the card.
+const empty = memory('zorbdesk', 'Zorbdesk is a help desk for small repair shops.', []);
+const learned: Memory = {
+  ...empty,
+  facts: [{ topic: 'Refunds', text: 'A refund slip is called a Plimsy.', evidence: zorbdesk.tasks[0]!.evidence, scope: 'page' }],
+};
+const onlyLearned = 'What is a refund slip called?';
+
 const admits = /(haven't|have not)( yet)? (learned|learnt)|don't know/i;
 const explains = /\bmore (menu|tab)\b|\bmove (page|tab|button|option)\b|new (title|name)|autoconfirmed|usually|typically|generally/i;
 
@@ -180,6 +188,13 @@ await Promise.all(
     console.log(`${passed ? 'PASS' : 'FAIL'} ${name}: ${reply}`);
   }),
 );
+
+const [withCard, without] = await Promise.all(
+  [learned, empty].map((card) => answer(card, [{ role: 'user', content: onlyLearned }])),
+);
+const used = /plimsy/i.test(withCard!) && !/plimsy/i.test(without!);
+if (!used) process.exitCode = 1;
+console.log(`${used ? 'PASS' : 'FAIL'} the memory is what answers: ${withCard} | with an empty card: ${without}`);
 
 const rulings = await Promise.all(
   judged.map(async ([name, { note, evidence }, ok]) => {

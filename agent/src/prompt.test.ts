@@ -2,23 +2,30 @@ import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync, readdirSync, rmdirSync, rmSync } from 'node:fs';
 import { afterAll, afterEach, describe, expect, test, vi } from 'vitest';
-import { type JobContext, Tagger, initializeLogger, voice } from '@livekit/agents';
+import { type JobContext, Tagger, initializeLogger, llm, voice } from '@livekit/agents';
 import { type Memory, renderMemory, saveMemory } from './memory.ts';
+import { CALL_MODEL, FALLBACK_MODEL } from './models.ts';
 import { instructions } from './prompt.ts';
 
 // The real session would dial LiveKit; this one records what the call was started with. The Agent is the real one.
-const sessions = vi.hoisted(() => [] as { agent?: { instructions: unknown } }[]);
+const sessions = vi.hoisted(
+  () => [] as { options: voice.AgentSessionOptions; agent?: { instructions: unknown }; record?: unknown }[],
+);
 vi.mock('@livekit/agents', async (importOriginal) => {
   const real = await importOriginal<typeof import('@livekit/agents')>();
   const { EventEmitter } = await import('node:events');
   class FakeSession extends EventEmitter {
+    options: object;
     agent?: { instructions: unknown };
-    constructor() {
+    record?: unknown;
+    constructor(options: object) {
       super();
+      this.options = options;
       sessions.push(this);
     }
-    async start({ agent }: { agent: { instructions: unknown } }) {
+    async start({ agent, record }: { agent: { instructions: unknown }; record?: unknown }) {
       this.agent = agent;
+      this.record = record;
     }
     say() {}
     generateReply() {}
@@ -152,9 +159,9 @@ test('main.ts does not import learn, browser or openrouter', () => {
 });
 
 // `node src/main.ts dev` in its own process, with no .env.local, a LiveKit address nothing listens on
-// and no OpenRouter key.
-async function startWorker(product: string | undefined) {
-  const { PRODUCT: _p, OPENROUTER_API_KEY: _k, ...inherited } = process.env;
+// and no OpenRouter or Deepgram key unless one is passed in.
+async function startWorker(product: string | undefined, keys: Record<string, string> = {}) {
+  const { PRODUCT: _p, OPENROUTER_API_KEY: _k, DEEPGRAM_API_KEY: _d, ...inherited } = process.env;
   const child = spawn(process.execPath, ['src/main.ts', 'dev'], {
     cwd: new URL('../', import.meta.url),
     env: {
@@ -162,6 +169,7 @@ async function startWorker(product: string | undefined) {
       LIVEKIT_URL: 'ws://127.0.0.1:9',
       LIVEKIT_API_KEY: 'test-key',
       LIVEKIT_API_SECRET: 'test-secret',
+      ...keys,
       ...(product === undefined ? {} : { PRODUCT: product }),
     },
     // A worker that does not refuse keeps trying to connect, so it is stopped here.
@@ -191,24 +199,47 @@ describe('starting the worker with no memory for PRODUCT fails with the message 
   });
 });
 
+describe('starting the worker with a memory but without a key it needs fails naming the variable', () => {
+  const keys = { DEEPGRAM_API_KEY: 'dg-test', OPENROUTER_API_KEY: 'sk-or-test' };
+
+  test.each(['DEEPGRAM_API_KEY', 'OPENROUTER_API_KEY'] as const)('no %s', { timeout: 20_000 }, async (missing) => {
+    const name = newName();
+    saveMemory(memory(name));
+    const { [missing]: _gone, ...others } = keys;
+    const { code, stderr } = await startWorker(name, others);
+
+    expect(stderr).toContain(`missing env ${missing}`);
+    expect(code).toBe(1);
+  });
+});
+
+test('.env.example lists DEEPGRAM_API_KEY, with no value', () => {
+  expect(readFileSync(new URL('../.env.example', import.meta.url), 'utf8')).toMatch(/^DEEPGRAM_API_KEY=$/m);
+});
+
+const env = (product: string) => {
+  vi.stubEnv('PRODUCT', product);
+  vi.stubEnv('LIVEKIT_API_KEY', 'test-key');
+  vi.stubEnv('LIVEKIT_API_SECRET', 'test-secret');
+  vi.stubEnv('DEEPGRAM_API_KEY', 'dg-test');
+  vi.stubEnv('OPENROUTER_API_KEY', 'sk-or-test');
+};
+
+// One call through the real entry, ended at once; returns the session it built.
+async function startCall(job?: { enableRecording: boolean }) {
+  const { default: agent } = await import('./main.ts');
+  const ctx = { job, room: { name: 'test-room' }, tagger: new Tagger(), shutdown() {}, async connect() {} };
+  await agent.entry(ctx as unknown as JobContext);
+  const session = sessions.at(-1)!;
+  // Ends the call, which clears the guard's timers.
+  (session as unknown as EventEmitter).emit(voice.AgentSessionEventTypes.Close, { reason: 'user_initiated' });
+  return session;
+}
+
 describe('each call loads the memory for PRODUCT', () => {
   initializeLogger({ pretty: false, level: 'silent' });
 
-  async function call() {
-    const { default: agent } = await import('./main.ts');
-    const ctx = { room: { name: 'test-room' }, tagger: new Tagger(), shutdown() {}, async connect() {} };
-    await agent.entry(ctx as unknown as JobContext);
-    const session = sessions.at(-1)!;
-    // Ends the call, which clears the guard's timers.
-    (session as unknown as EventEmitter).emit(voice.AgentSessionEventTypes.Close, { reason: 'user_initiated' });
-    return session.agent!.instructions;
-  }
-
-  const env = (product: string) => {
-    vi.stubEnv('PRODUCT', product);
-    vi.stubEnv('LIVEKIT_API_KEY', 'test-key');
-    vi.stubEnv('LIVEKIT_API_SECRET', 'test-secret');
-  };
+  const call = async () => (await startCall()).agent!.instructions;
 
   test('the agent answers from the saved memory, and a relearn reaches the next call', async () => {
     const name = newName();
@@ -227,5 +258,93 @@ describe('each call loads the memory for PRODUCT', () => {
     env(name);
 
     await expect(call()).rejects.toThrow(`no memory for "${name}"; run: npm run learn -- ${name} <url>`);
+  });
+});
+
+describe('the call runs on Deepgram and OpenRouter, with nothing on LiveKit inference', () => {
+  initializeLogger({ pretty: false, level: 'silent' });
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  async function learnedCall() {
+    const name = newName();
+    env(name);
+    saveMemory(memory(name));
+    return (await startCall()).options;
+  }
+
+  test('Deepgram STT and TTS, and an LLM fallback of CALL_MODEL then FALLBACK_MODEL through OpenRouter', async () => {
+    // Stubbed before the call: the OpenAI SDK takes hold of fetch when the client is built.
+    const asked: { url: string; authorization: string | null; model: unknown }[] = [];
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const request = new Request(input, init);
+      const { model } = (await request.json()) as { model: unknown };
+      asked.push({ url: request.url, authorization: request.headers.get('authorization'), model });
+      return new Response('data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+    });
+
+    const options = await learnedCall();
+    const deepgram = await import('@livekit/agents-plugin-deepgram');
+    const openai = await import('@livekit/agents-plugin-openai');
+
+    expect(options.stt).toBeInstanceOf(deepgram.STT);
+    expect((options.stt as InstanceType<typeof deepgram.STT>).model).toBe('nova-3');
+    expect(options.tts).toBeInstanceOf(deepgram.TTS);
+    expect((options.tts as InstanceType<typeof deepgram.TTS>).model).toMatch(/^aura-2-/);
+
+    expect(options.llm).toBeInstanceOf(llm.FallbackAdapter);
+    const { llms } = options.llm as llm.FallbackAdapter;
+    expect(llms.map((l) => l.model)).toEqual([CALL_MODEL, FALLBACK_MODEL]);
+    for (const child of llms) {
+      expect(child).toBeInstanceOf(openai.LLM);
+      const chatCtx = new llm.ChatContext();
+      chatCtx.addMessage({ role: 'user', content: 'Hello' });
+      const connOptions = { maxRetry: 0, retryIntervalMs: 0, timeoutMs: 3000 };
+      for await (const _chunk of child.chat({ chatCtx, connOptions })) {
+        // drained so the request is sent
+      }
+    }
+    const url = 'https://openrouter.ai/api/v1/chat/completions';
+    const authorization = 'Bearer sk-or-test';
+    expect(asked).toEqual([
+      { url, authorization, model: CALL_MODEL },
+      { url, authorization, model: FALLBACK_MODEL },
+    ]);
+  });
+
+  test('no inference STT, LLM, TTS, turn detector or adaptive interruption, with turn detection and barge-in kept', async () => {
+    // Dev mode is where the library's defaults are the cloud ones: an unset turn detector or interruption mode shows.
+    vi.stubEnv('LIVEKIT_DEV_MODE', '1');
+    const options = await learnedCall();
+    const real = await vi.importActual<typeof import('@livekit/agents')>('@livekit/agents');
+    // The real session resolves the options as the call would, filling in its defaults. It is not started.
+    const session = new real.voice.AgentSession(options);
+
+    expect(session.stt).not.toBeInstanceOf(real.inference.STT);
+    expect(session.tts).not.toBeInstanceOf(real.inference.TTS);
+    const models = session.llm instanceof real.llm.FallbackAdapter ? session.llm.llms : [session.llm];
+    for (const model of models) expect(model).not.toBeInstanceOf(real.inference.LLM);
+
+    const detection = session.turnDetection;
+    // v1-mini is the one inference turn detector that runs in this process.
+    expect(['vad', 'stt', 'turn-detector-v1-mini']).toContain(typeof detection === 'object' ? detection.model : detection);
+    expect(session.interruptionDetection).toBe('vad');
+    expect(session.sessionOptions.turnHandling.interruption.enabled).toBe(true);
+    expect(session.vad).toBeInstanceOf(real.inference.VAD); // the bundled silero model, which runs in this process
+    expect(session.sessionOptions.transcriptionTimeout).toBe(3000);
+  });
+});
+
+describe('the call is recorded by an explicit choice in the code', () => {
+  initializeLogger({ pretty: false, level: 'silent' });
+
+  // Recording stays on: transcripts feed the evals, and the call's outcome and tags upload only with it.
+  // Left unset, session.start takes the project setting from the job, so both project settings are tried.
+  test.each([true, false])('session.start gets record: true when the project setting is %s', async (enableRecording) => {
+    const name = newName();
+    env(name);
+    saveMemory(memory(name));
+
+    expect((await startCall({ enableRecording })).record).toBe(true);
   });
 });
