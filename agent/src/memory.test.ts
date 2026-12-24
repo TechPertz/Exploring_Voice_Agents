@@ -24,25 +24,37 @@ afterAll(() => {
   if (!hadDir && existsSync(DIR) && readdirSync(DIR).length === 0) rmdirSync(DIR);
 });
 
+const from = (url: string, quote: string) => [{ url, quote }];
+
 const memory = (name: string, over: Partial<Memory> = {}): Memory => ({
   name,
   url: 'https://www.zorbdesk.example/',
   learnedAt: '2026-12-21T18:09:00.000Z',
   model: 'fake/model',
+  judge: 'fake/judge',
   summary: 'Zorbdesk is a help desk for small repair shops.',
-  facts: [{ topic: 'pricing', text: 'The Quill plan is for three people.', source: 'https://www.zorbdesk.example/pricing' }],
+  facts: [
+    {
+      topic: 'pricing',
+      text: 'The Quill plan is for three people.',
+      evidence: from('https://www.zorbdesk.example/pricing', 'Quill is the plan for three'),
+      scope: 'page',
+    },
+  ],
   tasks: [
     {
       title: 'File a grumble',
       steps: ['Open the Gronk shelf', 'Press Blorp'],
-      source: 'https://help.zorbdesk.example/grumbles',
+      evidence: from('https://help.zorbdesk.example/grumbles', 'Press Blorp to file it'),
+      scope: 'kind of page',
       status: 'tried',
       finalStep: 'click "Publish grumble"',
     },
     {
       title: 'Invite a teammate',
       steps: ['Open the Crew drawer', 'Press Wobble'],
-      source: 'http://help.zorbdesk.example/crew?tab=2',
+      evidence: from('http://help.zorbdesk.example/crew?tab=2', 'Wobble adds a teammate'),
+      scope: 'product',
       status: 'read',
     },
   ],
@@ -65,7 +77,16 @@ test('save then load returns the same memory', () => {
   expect(filesFor(name)).toEqual([`${name}.json`]);
 });
 
-describe("missing, empty and invalid files throw the 'no memory for' message", () => {
+test('one to three pieces of evidence are kept as they are', () => {
+  const name = newName();
+  const m = memory(name);
+  m.facts[0]!.evidence = ['one', 'two', 'three'].map((n) => ({ url: `https://www.zorbdesk.example/${n}`, quote: `page ${n}` }));
+  saveMemory(m);
+
+  expect(loadMemory(name)).toEqual(m);
+});
+
+describe("only a missing file is 'no memory for'; a broken one is reported as invalid", () => {
   const noMemory = (name: string) => new Error(`no memory for "${name}"; run: npm run learn -- ${name} <url>`);
 
   test('missing file', () => {
@@ -73,22 +94,33 @@ describe("missing, empty and invalid files throw the 'no memory for' message", (
     expect(() => loadMemory(name)).toThrow(noMemory(name));
   });
 
+  const INVALID = (name: string) =>
+    new RegExp(`^memory file agent/memory/${name}\\.json is invalid: .+; fix or delete it$`);
+  const fact = (n: string, over: object) => JSON.stringify(memory(n, { facts: [{ ...memory(n).facts[0]!, ...over }] }));
+  const task = (n: string, over: object) => JSON.stringify(memory(n, { tasks: [{ ...memory(n).tasks[0]!, ...over }] }));
+
   test.each<[string, (name: string) => string]>([
     ['an empty file', () => ''],
     ['not JSON', () => '{"name": '],
     ['an empty object', () => '{}'],
     ['JSON null', () => 'null'],
-    ['a status that is neither read nor tried', (n) =>
-      JSON.stringify(memory(n, { tasks: [{ title: 't', steps: ['s'], source: 'x', status: 'guessed' as 'read' }] }))],
-    ['steps that are not a list', (n) =>
-      JSON.stringify(memory(n, { tasks: [{ title: 't', steps: 'Press Blorp' as unknown as string[], source: 'x', status: 'read' }] }))],
-    ['a fact with no source', (n) =>
-      JSON.stringify(memory(n, { facts: [{ topic: 'pricing', text: 'Free.' } as Memory['facts'][number]] }))],
+    ['a status that is neither read nor tried', (n) => task(n, { status: 'guessed' })],
+    ['steps that are not a list', (n) => task(n, { steps: 'Press Blorp' })],
+    ['a fact with no evidence', (n) => fact(n, { evidence: undefined })],
+    ['a task with no evidence', (n) => task(n, { evidence: undefined })],
+    ['an empty list of evidence', (n) => fact(n, { evidence: [] })],
+    ['four pieces of evidence', (n) => fact(n, { evidence: Array(4).fill({ url: 'x', quote: 'two words' }) })],
+    ['evidence with no quote', (n) => fact(n, { evidence: [{ url: 'x' }] })],
+    ['a scope that is not one of the three', (n) => task(n, { scope: 'site' })],
+    ['a fact with no scope', (n) => fact(n, { scope: undefined })],
+    ['no judge', (n) => JSON.stringify({ ...memory(n), judge: undefined })],
+    ['a v2 file, with source instead of evidence', (n) =>
+      fact(n, { evidence: undefined, scope: undefined, source: 'https://www.zorbdesk.example/' })],
     ['no summary', (n) => JSON.stringify({ ...memory(n), summary: undefined })],
   ])('%s', (_, content) => {
     const name = newName();
     put(name, content(name));
-    expect(() => loadMemory(name)).toThrow(noMemory(name));
+    expect(() => loadMemory(name)).toThrow(INVALID(name));
   });
 });
 
@@ -152,6 +184,8 @@ describe('renderMemory has no URLs, speaks finalStep last and marks read tasks',
     for (const part of [m.summary, m.facts[0].text, tried.title, ...tried.steps, read.title, ...read.steps]) {
       expect(text).toContain(part);
     }
+    // The evidence is for checking the notes, not for saying aloud.
+    for (const { quote } of [...m.facts, ...m.tasks].flatMap((note) => note.evidence)) expect(text).not.toContain(quote);
     expect(text).not.toMatch(/https?:\/\//);
     expect(text).not.toContain('zorbdesk.example');
     expect(text).not.toContain('undefined');

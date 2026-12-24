@@ -16,12 +16,20 @@ export async function chat(
 ): Promise<{ message: Message; costUsd: number }> {
   const body = JSON.stringify({ model, messages, tools, provider: { max_price: maxPrice, require_parameters: true } });
   for (let attempt = 1; ; attempt++) {
-    const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-      method: 'POST',
-      headers: { authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`, 'content-type': 'application/json' },
-      body,
-    });
-    const text = await res.text();
+    let res: Response;
+    let text: string;
+    try {
+      res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`, 'content-type': 'application/json' },
+        body,
+        signal: AbortSignal.timeout(120_000),
+      });
+      text = await res.text();
+    } catch (error) {
+      if (attempt === 2 || (error as Error).name !== 'TimeoutError') throw error;
+      continue;
+    }
     let data: any;
     try {
       data = JSON.parse(text);

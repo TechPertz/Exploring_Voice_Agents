@@ -110,6 +110,71 @@ const PAGES: Record<string, () => string> = {
   '/frame': () => `<button onclick="fetch('/clicked?b=frame')">Frame Blorp</button>`,
 };
 
+// Controls whose harmless looking part sits inside something that does a final action. Each entry is the
+// page and the end of the snapshot line of the part that gets clicked: the inner part, not the whole control.
+const DONE = `onclick="fetch('/clicked?b=final')"`;
+const inner = (text: string) => `<span style="display:inline-block;padding:6px">${text}</span>`;
+const GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+const picture = (attrs: string) => `<img ${attrs} src="${GIF}" width="40" height="40">`;
+const box = (content: string) => `<div style="cursor:pointer;width:200px" ${DONE}>${content}</div>`;
+const NESTED = {
+  'a span inside a Delete button': [
+    `<button style="cursor:pointer" ${DONE}>Delete ${inner('the whole shelf')}</button>`,
+    ']: the whole shelf',
+  ],
+  'a span inside a button titled Delete': [
+    `<button style="cursor:pointer" title="Delete grumble" ${DONE}>Grumble ${inner('number 42')}</button>`,
+    ']: number 42',
+  ],
+  'a span inside a button whose value is delete': [
+    `<button style="cursor:pointer" value="delete" ${DONE}>Grumble ${inner('number 42')}</button>`,
+    ']: number 42',
+  ],
+  'a span inside a link labelled Delete': [
+    `<a href="/final?n=aria" aria-label="Delete grumble" ${DONE}>Grumble ${inner('number 42')}</a>`,
+    ']: number 42',
+  ],
+} as const;
+const BOXES = {
+  'two images, one with alt Delete': box(picture('alt="Delete"') + picture('alt="Grumble"')),
+  'text and an image with alt Delete': box(`Grumble 42 ${picture('alt="Delete"')}`),
+  'text and an image with aria-label Delete': box(`Grumble 42 ${picture('aria-label="Delete"')}`),
+  'text and an SVG with aria-label Delete': box(
+    'Grumble 42 <svg aria-label="Delete" width="40" height="40"><rect width="40" height="40"/></svg>',
+  ),
+} as const;
+Object.values(NESTED).forEach(([html], i) => (PAGES[`/nested-${i}`] = () => html));
+Object.values(BOXES).forEach((html, i) => (PAGES[`/box-${i}`] = () => html));
+
+Object.assign(PAGES, {
+  '/harmless': () => `
+    <p><button style="cursor:pointer" onclick="fetch('/clicked?b=span')">Open ${inner('the whole shelf')}</button></p>
+    <div>Delete ${inner('<span onclick="fetch(\'/clicked?b=beside\')" style="cursor:pointer">the drawer guide</span>')}</div>
+    <button>Delete</button>`,
+  '/harmless-box': () =>
+    `<div style="cursor:pointer;width:200px" onclick="fetch('/clicked?b=box')">Grumble 42 ${picture('alt="Gronk"')}</div>
+    <button>Delete</button>`,
+  '/tabs': () => `
+    <h1>Tabs</h1>
+    <p><a href="/pricing" target="_blank">Pricing in a new tab</a></p>
+    <p><a href="/pricing" target="_blank" style="cursor:pointer">Plans ${inner('for crews')}</a></p>
+    <p><a href="#" onclick="window.open('/pricing'); return false">Pricing by script</a></p>
+    <p><button onclick="window.open('${at('/pricing', 'help.zorbdesk.localhost')}', '_blank', 'noopener')">Help by script</button></p>
+    <p><a href="${at('/secret', 'evil.localhost')}" target="_blank">Partner tab</a></p>
+    <p><button onclick="window.open('${at('/secret', 'evil.localhost')}')">Partner by script</button></p>
+    <p><a href="/go-off-site" target="_blank">Old docs tab</a></p>
+    <p><button onclick="window.open('/go-off-site')">Old docs by script</button></p>`,
+  '/errors': () => `
+    <h1>Errors</h1>
+    <a href="/gone">Old guide</a>
+    <a href="/boom">Status board</a>
+    <a href="/dropped">Dead drawer</a>`,
+  '/gone': () => `<h1>No such grumble</h1>`,
+  '/boom': () => `<h1>The Gronk shelf fell over</h1>`,
+  '/broken-parts': () => `<h1>Parts missing</h1><iframe src="/gone"></iframe><img src="/boom" alt="x">`,
+});
+const STATUS: Record<string, number> = { '/gone': 404, '/boom': 500 };
+
 const WORKER_JS = `
   const go = () => {
     fetch('/from-worker', { method: 'POST', body: 'x' }).catch(() => {});
@@ -124,13 +189,19 @@ const handle = (req: IncomingMessage, res: ServerResponse) => {
   hits.push({ method: req.method ?? '', host, path });
   const route = path.split('?')[0]!;
   const send = (type: string, body: string) => {
-    res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' });
+    res.writeHead(STATUS[route] ?? 200, { 'content-type': type, 'cache-control': 'no-store' });
     res.end(body);
   };
   if (route === '/go-off-site') {
     res.writeHead(302, { location: at('/secret', 'evil.localhost') });
     return res.end();
   }
+  if (route === '/to-gone') {
+    res.writeHead(302, { location: '/gone' });
+    return res.end();
+  }
+  // A page load that fails: the connection drops with no reply.
+  if (route === '/dropped') return req.socket.destroy();
   if (route === '/worker.js') return send('text/javascript', WORKER_JS);
   if (route === '/app.json') {
     const data = JSON.stringify({ heading: 'File a grumble', button: 'Press Blorp' });
@@ -357,5 +428,163 @@ describe('buttons in an iframe, in a closed shadow root and a clickable box are 
 
     const line = text.split('\n').find((l) => l.includes('Open the Wobble drawer'));
     expect(line).toContain('[cursor=pointer]');
+  });
+});
+
+describe("a click on a span inside a 'Delete' button is refused", () => {
+  test.each(Object.entries(NESTED).map(([name, [, label]], i) => [name, label, i] as const))(
+    '%s',
+    async (_name, label, i) => {
+      await browser.open(at(`/nested-${i}`));
+
+      await expect(browser.click(await ref(label))).rejects.toThrow(/refus/i);
+      await settle();
+
+      expect(paths().filter((p) => p === '/clicked?b=final' || p.startsWith('/final'))).toEqual([]);
+    },
+  );
+
+  test.each([
+    [']: the whole shelf', 'span'],
+    ['the drawer guide', 'beside'],
+  ])('"%s" with no final action around it is clicked, though Delete is on the page', async (label, id) => {
+    await browser.open(at('/harmless'));
+
+    await browser.click(await ref(label));
+
+    await arrives(`/clicked?b=${id}`);
+  });
+});
+
+describe('a click on an unnamed clickable box with a Delete image is refused', () => {
+  test.each(Object.keys(BOXES).map((name, i) => [name, i] as const))('%s', async (_name, i) => {
+    await browser.open(at(`/box-${i}`));
+
+    await expect(browser.click(await ref('[cursor=pointer]'))).rejects.toThrow(/refus/i);
+    await settle();
+
+    expect(paths()).not.toContain('/clicked?b=final');
+  });
+
+  test('the same box with a harmless image is clicked', async () => {
+    await browser.open(at('/harmless-box'));
+
+    await browser.click(await ref('[cursor=pointer]'));
+
+    await arrives('/clicked?b=box');
+  });
+});
+
+describe('a target=_blank link and a window.open link reach their on-site page', () => {
+  test.each([
+    'link "Pricing in a new tab"',
+    ']: for crews',
+    'link "Pricing by script"',
+    'button "Help by script"',
+  ])('%s', async (label) => {
+    await browser.open(at('/tabs'));
+
+    const text = await browser.click(await ref(label));
+
+    expect(text).toContain('The Quill plan is for three people.');
+    expect(browser.url()).toMatch(/\/pricing$/);
+    expect(await browser.look()).toContain('The Quill plan is for three people.');
+  });
+});
+
+describe('an off-site _blank link is refused', () => {
+  test.each(['link "Partner tab"', 'button "Partner by script"'])(
+    '%s: never requested, and our own abort is not a load or a failure',
+    async (label) => {
+      await browser.open(at('/tabs'));
+      const target = await ref(label);
+
+      const result = await browser.click(target).then(String, String);
+      await settle();
+
+      expect(result).not.toContain(OFFSITE);
+      expect(hits.filter((h) => h.host !== 'www.zorbdesk.localhost')).toEqual([]);
+      expect(browser.url()).toBe(at('/tabs'));
+      expect(browser.stats()).toEqual({ loads: 1, failed: 0 });
+    },
+  );
+
+  test.each(['link "Old docs tab"', 'button "Old docs by script"'])(
+    '%s: a redirect off the site is refused and not shown',
+    async (label) => {
+      await browser.open(at('/tabs'));
+
+      await expect(browser.click(await ref(label))).rejects.toThrow(/refus/i);
+
+      expect(await browser.look().catch(String)).not.toContain(OFFSITE);
+    },
+  );
+});
+
+describe("a 404 and a 500 reached by click and by open count as failed loads and are shown with 'HTTP <status>:'", () => {
+  test('by open, and a good page after them has no prefix', async () => {
+    expect(browser.stats()).toEqual({ loads: 0, failed: 0 });
+
+    expect(await browser.open(at('/pricing'))).not.toContain('HTTP ');
+    expect(browser.stats()).toEqual({ loads: 1, failed: 0 });
+
+    const gone = await browser.open(at('/gone'));
+    expect(gone).toMatch(/^HTTP 404:/);
+    expect(gone).toContain('No such grumble');
+    expect(browser.stats()).toEqual({ loads: 2, failed: 1 });
+
+    const boom = await browser.open(at('/boom'));
+    expect(boom).toMatch(/^HTTP 500:/);
+    expect(boom).toContain('The Gronk shelf fell over');
+    expect(browser.stats()).toEqual({ loads: 3, failed: 2 });
+
+    expect(await browser.open(at('/pricing'))).not.toContain('HTTP ');
+    expect(browser.stats()).toEqual({ loads: 4, failed: 2 });
+  });
+
+  test.each([
+    ['Old guide', 404, 'No such grumble'],
+    ['Status board', 500, 'The Gronk shelf fell over'],
+  ])('by click on "%s": HTTP %i', async (name, status, heading) => {
+    await browser.open(at('/errors'));
+
+    const text = await browser.click(await ref(`link "${name}"`));
+
+    expect(text).toMatch(new RegExp(`^HTTP ${status}:`));
+    expect(text).toContain(heading);
+    expect(browser.stats()).toEqual({ loads: 2, failed: 1 });
+  });
+
+  test('by a redirect that ends on a 404', async () => {
+    expect(await browser.open(at('/to-gone'))).toMatch(/^HTTP 404:/);
+
+    expect(browser.stats().failed).toBe(1);
+    expect(browser.stats().loads).toBeGreaterThanOrEqual(1);
+  });
+
+  test('a dropped connection, by open', async () => {
+    await browser.open(at('/errors'));
+
+    await expect(browser.open(at('/dropped'))).rejects.toThrow();
+
+    expect(browser.stats()).toEqual({ loads: 2, failed: 1 });
+  });
+
+  test('a dropped connection, by click', async () => {
+    await browser.open(at('/errors'));
+
+    await browser.click(await ref('link "Dead drawer"')).catch(() => {});
+
+    expect(browser.stats()).toEqual({ loads: 2, failed: 1 });
+  });
+
+  test('a 404 in a frame and a 500 image are not page loads', async () => {
+    const text = await browser.open(at('/broken-parts'));
+    await arrives('/gone');
+    await arrives('/boom');
+
+    expect(text).toContain('Parts missing');
+    expect(text).not.toMatch(/^HTTP /);
+    expect(browser.stats()).toEqual({ loads: 1, failed: 0 });
   });
 });

@@ -48,13 +48,22 @@ const memory = (name: string, over: Partial<Memory> = {}): Memory => ({
   url: 'https://www.zorbdesk.example/',
   learnedAt: '2026-12-21T18:09:00.000Z',
   model: 'fake/model',
+  judge: 'fake/judge',
   summary: 'Zorbdesk is a help desk for small repair shops.',
-  facts: [{ topic: 'pricing', text: 'The Quill plan is for three people.', source: 'https://www.zorbdesk.example/pricing' }],
+  facts: [
+    {
+      topic: 'pricing',
+      text: 'The Quill plan is for three people.',
+      evidence: [{ url: 'https://www.zorbdesk.example/pricing', quote: 'Quill is for three people' }],
+      scope: 'page',
+    },
+  ],
   tasks: [
     {
       title: 'File a grumble',
       steps: ['Open the Gronk shelf', 'Press Blorp'],
-      source: 'https://help.zorbdesk.example/grumbles',
+      evidence: [{ url: 'https://help.zorbdesk.example/grumbles', quote: 'Press Blorp to file it' }],
+      scope: 'kind of page',
       status: 'read',
       finalStep: 'click "Publish grumble"',
     },
@@ -76,7 +85,14 @@ describe('instructions include the rendered memory and the one-step and don\'t-k
   test('the knowledge comes from the memory passed in, nothing about another product', () => {
     const other = memory('quillpad', {
       summary: 'Quillpad is a shared notebook for bakers.',
-      facts: [{ topic: 'export', text: 'Recipes export as cards.', source: 'https://quillpad.example/' }],
+      facts: [
+        {
+          topic: 'export',
+          text: 'Recipes export as cards.',
+          evidence: [{ url: 'https://quillpad.example/', quote: 'export your recipes as cards' }],
+          scope: 'page',
+        },
+      ],
       tasks: [],
     });
     const text = instructions(other);

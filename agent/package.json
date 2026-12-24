@@ -7,7 +7,8 @@
     "typecheck": "tsc --noEmit",
     "learn": "node --env-file=.env.local src/learn.ts",
     "ask": "node --env-file=.env.local src/ask.ts",
-    "check:live": "node --env-file=.env.local src/live-check.ts"
+    "check:live": "node --env-file=.env.local src/live-check.ts",
+    "check:learn": "node --env-file=.env.local src/learn-check.ts"
   },
   "type": "module",
   "dependencies": {

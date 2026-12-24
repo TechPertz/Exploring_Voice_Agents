@@ -9,11 +9,14 @@ import type { Message } from './openrouter.ts';
 // AC6: nothing in the code is about one product; any name and URL is learned the same way.
 vi.setConfig({ testTimeout: 90_000 });
 
+// The two live checks name the product they grade; nothing the product runs on may.
+const LIVE_CHECKS = ['live-check.ts', 'learn-check.ts'];
+
 describe('no product-specific text in agent/src outside tests and live-check.ts', () => {
   test("no source file mentions 'wikipedia', in any case", () => {
     const src = new URL('./', import.meta.url);
     const files = readdirSync(src, { recursive: true, encoding: 'utf8' }).filter(
-      (f) => f.endsWith('.ts') && !f.endsWith('.test.ts') && f !== 'live-check.ts',
+      (f) => f.endsWith('.ts') && !f.endsWith('.test.ts') && !LIVE_CHECKS.includes(f),
     );
     const mentions = files.flatMap((f) =>
       readFileSync(new URL(f, src), 'utf8')
@@ -37,6 +40,7 @@ const PRODUCTS = [
     about: `Fernwick is a record book for beekeepers. Every hive has its own card, every visit is noted on the card,
       and the Smoke list shows which hives are due for a look this week so that none is left out over the summer.`,
     fact: 'A record book for beekeepers.',
+    quote: 'a record book for beekeepers', // copied from `about`
     task: 'Add a hive card',
     steps: ['Open the Smoke list', 'Press New card'],
   },
@@ -48,6 +52,7 @@ const PRODUCTS = [
     about: `Quillmere takes bookings for village halls. Caretakers mark the rooms and the hours that are free, clubs pick
       a slot from the Lantern board, and the hall diary then shows who holds the key on each evening of the month.`,
     fact: 'Takes bookings for village halls.',
+    quote: 'takes bookings for village halls',
     task: 'Book a room',
     steps: ['Open the Lantern board', 'Pick a free slot'],
   },
@@ -78,12 +83,23 @@ const PRELOAD = `data:text/javascript,${encodeURIComponent(`
 `)}`;
 
 async function learnCli(name: string, url: string, calls: [string, object][]) {
-  const requests: Sent[] = [];
+  const requests: Sent[] = []; // the learner's
+  const judged: Sent[] = [];
   const api = createServer((req, res) => {
     let body = '';
     req.on('data', (chunk) => (body += chunk));
     req.on('end', () => {
-      requests.push(JSON.parse(body));
+      const sent = JSON.parse(body);
+      // The judge asks without tools; it passes every note here.
+      if (!sent.tools) {
+        judged.push(sent);
+        const content = JSON.stringify({ verdict: 'ok', scope: 'page', reason: 'The quote says it.' });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return void res.end(
+          JSON.stringify({ choices: [{ message: { role: 'assistant', content } }], usage: { cost: 0.0001 } }),
+        );
+      }
+      requests.push(sent);
       const next = calls[requests.length - 1];
       if (!next) {
         res.writeHead(402, { 'content-type': 'application/json' });
@@ -101,7 +117,7 @@ async function learnCli(name: string, url: string, calls: [string, object][]) {
     });
   });
   await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
-  const { LEARN_MODEL: _, ...inherited } = process.env;
+  const { LEARN_MODEL: _, JUDGE_MODEL: _j, ...inherited } = process.env;
   const child = spawn(process.execPath, ['--import', PRELOAD, 'src/learn.ts', name, url], {
     cwd: AGENT,
     env: {
@@ -117,7 +133,7 @@ async function learnCli(name: string, url: string, calls: [string, object][]) {
   const code = await new Promise<number | null>((resolve) => child.on('close', resolve));
   api.closeAllConnections();
   await new Promise((resolve) => api.close(resolve));
-  return { code, stderr, requests };
+  return { code, stderr, requests, judged };
 }
 
 // The real memory folder, so only names no product would have.
@@ -139,10 +155,11 @@ describe('a different name and URL produces a memory the same way', () => {
   test('two unrelated sites get the same instructions and tools, and each its own memory', async () => {
     const learnProduct = async (p: Product) => {
       const name = `${PREFIX}-${p.slug}`;
+      const guide = `${p.steps.join(', then ')}.`; // as the guide page words it
       const result = await learnCli(name, at(p), [
-        ['save_fact', { topic: 'what it is', text: p.fact }],
+        ['save_fact', { topic: 'what it is', text: p.fact, quotes: [p.quote] }],
         ['open', { url: at(p, p.guide) }],
-        ['save_task', { title: p.task, steps: p.steps }],
+        ['save_task', { title: p.task, steps: p.steps, quotes: [guide] }],
         ['finish', { summary: p.fact, main_tasks: [p.task] }],
       ]);
       expect(result.stderr).toBe('');
@@ -152,11 +169,15 @@ describe('a different name and URL produces a memory the same way', () => {
         url: at(p),
         learnedAt: expect.any(String),
         model: 'deepseek/deepseek-v4.1-flash-1214',
+        judge: 'anthropic/claude-haiku-5.5',
         summary: p.fact,
-        facts: [{ topic: 'what it is', text: p.fact, source: at(p) }],
-        tasks: [{ title: p.task, steps: p.steps, source: at(p, p.guide), status: 'read' }],
+        facts: [{ topic: 'what it is', text: p.fact, evidence: [{ url: at(p), quote: p.quote }], scope: 'page' }],
+        tasks: [
+          { title: p.task, steps: p.steps, evidence: [{ url: at(p, p.guide), quote: guide }], scope: 'page', status: 'read' },
+        ],
         gaps: [],
       });
+      expect(result.judged.map((r) => r.model)).toEqual(Array(2).fill('anthropic/claude-haiku-5.5'));
       return { name, requests: result.requests };
     };
     const [one, two] = PRODUCTS as [Product, Product];

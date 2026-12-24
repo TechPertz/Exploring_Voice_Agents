@@ -1,7 +1,10 @@
-import { chromium } from 'playwright';
+import { type Request, chromium } from 'playwright';
 
 const CHUNK = 20_000;
 const FINAL_ACTION = /\b(publish|send|submit|delete|remove|pay|buy|subscribe|unsubscribe|confirm)\b/i;
+// What a click would count as. [onclick] is left out of the second list, so an inner handler cannot hide the
+// button or link around it.
+const CONTROLS = 'a, button, input, select, summary, label, [role=button], [role=link], [role=menuitem], [role=tab], [role=option]';
 const EMAIL = /\S+@\S+\.\S+/;
 // shortcut: any run of 7+ digits counts as a phone number, so long dates and order numbers are refused too.
 const PHONE = /\d(?:[\s().+-]*\d){6,}/;
@@ -13,6 +16,13 @@ const INIT = `
   delete window.SharedWorker;
   const attach = Element.prototype.attachShadow;
   Element.prototype.attachShadow = function (init) { return attach.call(this, { ...init, mode: 'open' }); };
+  // New windows stay in this one, so the site check applies to them. Frames keep theirs, which get closed.
+  if (window === window.top) {
+    window.addEventListener('click', (e) => {
+      for (const el of e.composedPath()) if (el.matches?.('a, area')) el.setAttribute('target', '_self');
+    }, true);
+    window.open = (url) => { if (url) location.assign(url); return null; };
+  }
 `;
 
 // Drops link addresses, images and unnamed wrappers. A clickable one keeps its line.
@@ -72,6 +82,24 @@ export async function openBrowser(site: string) {
   let snapshot = '';
   let rest = '';
 
+  // Page loads of the main frame. A redirect counts once, where it ends.
+  let loads = 0;
+  let failed = 0;
+  let status = 0; // of the page on screen
+  const isLoad = (request: Request) => request.isNavigationRequest() && request.frame() === page.mainFrame();
+  page.on('response', (response) => {
+    if (!isLoad(response.request()) || (response.status() >= 300 && response.status() < 400)) return;
+    status = response.status();
+    loads++;
+    if (status >= 400) failed++;
+  });
+  page.on('requestfailed', (request) => {
+    // ERR_ABORTED is our own refusal, or a load that another one replaced.
+    if (!isLoad(request) || request.failure()?.errorText === 'net::ERR_ABORTED') return;
+    loads++;
+    failed++;
+  });
+
   // Redirects are only seen at their first address, so where the page ended up is checked too.
   const checkSite = async () => {
     const url = page.url();
@@ -104,7 +132,8 @@ export async function openBrowser(site: string) {
     await checkSite();
     snapshot = rest = tidy(await page.ariaSnapshot({ mode: 'ai' }));
     await checkSite();
-    return more();
+    const text = await more();
+    return status >= 400 ? `HTTP ${status}: ${text}` : text;
   };
 
   const act = async (action: () => Promise<unknown>) => {
@@ -117,14 +146,33 @@ export async function openBrowser(site: string) {
     look,
     more,
     url: () => page.url(),
+    title: () => page.title(),
+    stats: () => ({ loads, failed }),
     async open(url: string) {
       if (!onSite(url)) throw new Error(`refused: only http(s) pages of the product site can be opened, not ${url}`);
       return act(() => page.goto(url));
     },
     async click(ref: string) {
       const name = label(snapshot, ref);
-      if (FINAL_ACTION.test(name)) throw new Error(`refused: ${ref} looks like a final action`);
-      return act(() => page.locator(`aria-ref=${ref}`).click({ timeout: 5000 }));
+      const target = page.locator(`aria-ref=${ref}`);
+      // A click also reaches the controls around the element, so their names count too.
+      const around = await target.evaluate(
+        (el, controls) =>
+          [el.closest(`${controls}, [onclick]`) ?? el, el.closest(controls) ?? el]
+            .flatMap((c: any) => [
+              c.innerText ?? c.textContent,
+              c.value,
+              c.getAttribute('title'),
+              ...[c, ...c.querySelectorAll('img, svg')].flatMap((i) => [i.getAttribute('aria-label'), i.getAttribute('alt')]),
+            ])
+            .join('\n'),
+        CONTROLS,
+        { timeout: 5000 },
+      );
+      if (FINAL_ACTION.test(name) || FINAL_ACTION.test(around)) {
+        throw new Error(`refused: ${ref} looks like a final action`);
+      }
+      return act(() => target.click({ timeout: 5000 }));
     },
     async type(ref: string, text: string) {
       if (EMAIL.test(text) || PHONE.test(text)) throw new Error('refused: no email addresses or phone numbers');

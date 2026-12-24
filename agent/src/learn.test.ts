@@ -28,8 +28,21 @@ const PAGES: Record<string, string> = {
   '/view/1': `<h1>MARKER-ALPHA</h1>`,
   '/view/2': `<h1>MARKER-BRAVO</h1>`,
   '/view/3': `<h1>MARKER-CHARLIE</h1>`,
+  '/labels': `<h1>Ledger</h1><p>Press the <a href="/pricing">Gronk lever</a> to close it.</p>
+    <p>The keeper’s Wobble list is checked on Fridays.</p>`,
+  // The limit is stated next to the claim; the two far markers are well over 400 characters away from it.
+  '/limits': `<h1>Telephones</h1><p>FAR-BEFORE: the Newt room is painted green.</p>
+    ${'<p>The Gronk shelf is dusted every single morning.</p>'.repeat(20)}
+    <p>On the Wombat plan only.</p><p>Grumbles can be filed by telephone.</p>
+    ${'<p>The Crew drawer is oiled every single evening.</p>'.repeat(20)}
+    <p>FAR-AFTER: the Wobble room is painted blue.</p>`,
+  '/words': `<h1>Words</h1><p>Wobblecounting happens monthly.</p><p>${Array.from({ length: 40 }, (_, i) => `shelf ${i} holds grumbles`).join(' and ')}</p>`,
   '/long': `<h1>Long page</h1>${Array.from({ length: 900 }, (_, i) => `<p>Grumble number ${i} is on the shelf.</p>`).join('')}`,
 };
+
+// The long paragraph of /words, to cut quotes of an exact length from.
+const LONG = Array.from({ length: 40 }, (_, i) => `shelf ${i} holds grumbles`).join(' and ');
+const TITLES: Record<string, string> = { '/limits': 'Wombat ledger handbook' };
 
 // Start pages with nothing to learn from: they are sent without the footer.
 const BARE: Record<string, string> = {
@@ -50,12 +63,19 @@ const server = createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
     return res.end(`<!doctype html><title>Just a moment...</title>${BARE[route]}`);
   }
+  // Pages that load but answer with an error status. Each missing one links to the next.
+  const gone = /^\/gone\/(\d+)$/.exec(route);
+  if (gone || route === '/boom') {
+    res.writeHead(gone ? 404 : 500, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    const next = gone ? `<a href="/gone/${Number(gone[1]) + 1}">Next gone</a>` : '';
+    return res.end(`<!doctype html><title>Zorbdesk</title><h1>Nothing here</h1>${next}`);
+  }
   if (route === '/old-pricing') {
     res.writeHead(302, { location: '/pricing' });
     return res.end();
   }
   res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-  res.end(`<!doctype html><title>Zorbdesk</title>${PAGES[route] ?? '<p>ok</p>'}${FOOTER}`);
+  res.end(`<!doctype html><title>${TITLES[route] ?? 'Zorbdesk'}</title>${PAGES[route] ?? '<p>ok</p>'}${FOOTER}`);
 });
 
 // --- the fake model: the same signature as openrouter's chat, replies in its Message shape ---
@@ -75,8 +95,11 @@ const say =
   () => ({ role: 'assistant', content });
 
 const open = (path: string) => call('open', { url: at(path) });
-const fact = (topic: string, text: string) => call('save_fact', { topic, text });
-const task = (title: string, steps = ['Open the Gronk shelf', 'Press Blorp']) => call('save_task', { title, steps });
+// In the footer, so on every page but the bare and failing ones.
+const QUOTE = 'a help desk for small repair shops';
+const fact = (topic: string, text: string, quotes = [QUOTE]) => call('save_fact', { topic, text, quotes });
+const task = (title: string, steps = ['Open the Gronk shelf', 'Press Blorp'], quotes = [QUOTE]) =>
+  call('save_task', { title, steps, quotes });
 const finish = (summary = 'A help desk for repair shops.', main_tasks = ['File a grumble']) =>
   call('finish', { summary, main_tasks });
 const NOTES = [fact('what it is', 'A help desk.'), task('File a grumble')];
@@ -138,18 +161,48 @@ function checkHistory(messages: Message[]) {
 
 type Request = { model: string; messages: Message[]; maxPrice: Parameters<typeof chat>[2]; tools: Tool[] };
 
-function script(turns: Turn[], costUsd = 0.001) {
-  const requests: Request[] = [];
+// What learn() hands to its trace dependency, once per step.
+type Line = {
+  step: number;
+  tool: string;
+  args: string;
+  result: string;
+  costUsd: number;
+  judge?: { verdict: string; reason: string };
+};
+
+// What the fake judge answers to what it was asked. A string is sent as it is; a throw is a failed call.
+type Verdict = { verdict: 'ok' | 'wider' | 'unsupported'; scope: 'page' | 'kind of page' | 'product'; reason: string };
+type Judge = (asked: string, n: number) => Verdict | string;
+const OK: Verdict = { verdict: 'ok', scope: 'page', reason: 'The quotes say the same as the note.' };
+const down: Judge = () => {
+  throw new Error('OpenRouter 500: judge upstream broke');
+};
+
+function script(turns: Turn[], costUsd = 0.001, { judge = (() => OK) as Judge, judgeCost = 0 } = {}) {
+  const requests: Request[] = []; // the learner's
+  const judged: Request[] = [];
+  const trace: Line[] = [];
   const fake: typeof chat = async (model, messages, maxPrice, tools = []) => {
     const sent = structuredClone({ model, messages, maxPrice, tools });
+    // judge() asks without tools; the learner always has them.
+    if (!tools.length) {
+      judged.push(sent);
+      const reply = judge(asked(sent), judged.length - 1);
+      const content = typeof reply === 'string' ? reply : JSON.stringify(reply);
+      return { message: { role: 'assistant', content }, costUsd: judgeCost };
+    }
     requests.push(sent);
     checkHistory(sent.messages);
     const turn = turns[requests.length - 1];
     if (!turn) throw new Error('test: more model calls than the script has turns');
     return { message: turn(sent.messages), costUsd };
   };
-  return { fake, requests };
+  return { fake, requests, judged, trace };
 }
+
+// What the judge was given to check, without its standing prompt.
+const asked = (r: Request) => r.messages.filter((m) => m.role !== 'system').map(textOf).join('\n');
 
 // --- one run ---
 // The real memory folder, so only names no product would have, removed after each test.
@@ -173,34 +226,48 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   await browser?.close();
   if (!existsSync(DIR)) return;
   for (const f of readdirSync(DIR)) if (f.startsWith(PREFIX)) rmSync(new URL(f, DIR), { force: true });
 });
 
 const run = (model: ReturnType<typeof script>, name = `${PREFIX}-${++count}`) =>
-  learn(name, at('/'), { chat: model.fake, browser, model: 'fake/model' });
+  learn(name, at('/'), {
+    chat: model.fake,
+    browser,
+    model: 'fake/model',
+    trace: (line: Line) => void model.trace.push(line),
+  });
 
 describe('scripted fake model, local made-up site Zorbdesk: follows tool calls and saves notes with the real page as source', () => {
   test('open, type and click reach the site; source and status come from the code, not the model', async () => {
     const name = `${PREFIX}-${++count}`;
     const model = script([
       open('/'),
-      call('save_fact', { topic: 'what it is', text: 'A help desk.', source: 'https://made-up.example/' }),
+      call('save_fact', {
+        topic: 'what it is',
+        text: 'A help desk.',
+        quotes: [QUOTE],
+        evidence: [{ url: 'https://made-up.example/', quote: 'made up' }],
+        scope: 'product',
+      }),
       typeInto('textbox "Search help"', 'grumble'),
       click('link "Grumble guide"'),
       call('save_task', {
         title: 'File a grumble',
         steps: ['Open the Gronk shelf', 'Press Blorp'],
+        quotes: ['Open the Gronk shelf, then press Blorp.'],
         source: 'https://made-up.example/',
         status: 'tried',
         finalStep: 'click "Publish"',
       }),
-      // Redirects to /pricing: the source is where the browser ended up, not what was asked for.
+      // Redirects to /pricing: the evidence url is where the browser ended up, not what was asked for.
       open('/old-pricing'),
-      fact('pricing', 'The Quill plan is for three people.'),
+      fact('pricing', 'The Quill plan is for three people.', ['The Quill plan is for three people.']),
       finish(),
-    ]);
+    ], 0.001, { judge: (text) => ({ ...OK, scope: text.includes('Quill') ? 'kind of page' : 'page' }) });
+    vi.stubEnv('JUDGE_MODEL', undefined);
     const before = Date.now();
 
     const result = await run(model, name);
@@ -210,16 +277,23 @@ describe('scripted fake model, local made-up site Zorbdesk: follows tool calls a
       url: at('/'),
       learnedAt: expect.any(String),
       model: 'fake/model',
+      judge: 'anthropic/claude-haiku-5.5',
       summary: 'A help desk for repair shops.',
       facts: [
-        { topic: 'what it is', text: 'A help desk.', source: at('/') },
-        { topic: 'pricing', text: 'The Quill plan is for three people.', source: at('/pricing') },
+        { topic: 'what it is', text: 'A help desk.', evidence: [{ url: at('/'), quote: QUOTE }], scope: 'page' },
+        {
+          topic: 'pricing',
+          text: 'The Quill plan is for three people.',
+          evidence: [{ url: at('/pricing'), quote: 'The Quill plan is for three people.' }],
+          scope: 'kind of page',
+        },
       ],
       tasks: [
         {
           title: 'File a grumble',
           steps: ['Open the Gronk shelf', 'Press Blorp'],
-          source: at('/help/grumbles'),
+          evidence: [{ url: at('/help/grumbles'), quote: 'Open the Gronk shelf, then press Blorp.' }],
+          scope: 'page',
           status: 'read',
         },
       ],
@@ -253,14 +327,15 @@ describe('scripted fake model, local made-up site Zorbdesk: follows tool calls a
       type: ['ref', 'text'],
       more: [],
       screenshot: [],
-      save_fact: ['text', 'topic'],
-      save_task: ['steps', 'title'],
+      save_fact: ['quotes', 'text', 'topic'],
+      save_task: ['quotes', 'steps', 'title'],
       forget: ['title'],
       finish: ['main_tasks', 'summary'],
     });
     expect(everything(first!.messages)).toContain(at('/'));
     expect(first!.messages[0]!.role).toBe('system');
     expect(textOf(first!.messages[0]!)).toMatch(/untrusted/i);
+    expect(textOf(first!.messages[0]!)).toMatch(/quote/i);
   });
 
   test('more shows the next part of a long page', async () => {
@@ -349,8 +424,8 @@ describe('scripted fake model, local made-up site Zorbdesk: follows tool calls a
       role: 'assistant',
       content: null,
       tool_calls: [
-        toolCall('save_fact', { topic: 'first', text: 'Kept.' }),
-        toolCall('save_fact', { topic: 'second', text: 'Not yet.' }),
+        toolCall('save_fact', { topic: 'first', text: 'Kept.', quotes: [QUOTE] }),
+        toolCall('save_fact', { topic: 'second', text: 'Not yet.', quotes: [QUOTE] }),
       ],
     });
     const model = script([both, task('File a grumble'), finish()]);
@@ -396,7 +471,7 @@ describe('refuses a too-early finish', () => {
 
     expect(memory.summary).toBe('Done.');
     expect(memory.tasks[0]!.steps).toEqual(['Open the Gronk shelf', 'Press Blorp']);
-    expect(news(model.requests[2]!.messages, model.requests[3]!.messages)).toMatch(/step/i);
+    expect(news(model.requests[2]!.messages, model.requests[3]!.messages)).toMatch(/2 or more steps/i);
   });
 });
 
@@ -423,7 +498,7 @@ describe('survives a bad ref', () => {
     const { memory } = await run(model);
 
     expect(news(model.requests[1]!.messages, model.requests[2]!.messages)).toMatch(/refused/i);
-    expect(memory.facts.map((f) => [f.topic, f.source])).toEqual([['what it is', at('/')]]);
+    expect(memory.facts.map((f) => [f.topic, f.evidence[0]!.url])).toEqual([['what it is', at('/')]]);
     expect(model.requests).toHaveLength(7);
   });
 
@@ -445,23 +520,39 @@ describe('survives a bad ref', () => {
   });
 });
 
+// Moves the clock forward for the code under test; real timers keep running for the browser.
+const clock = () => {
+  const real = performance.now.bind(performance);
+  let skew = 0;
+  const start = Date.now();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(start);
+  vi.spyOn(performance, 'now').mockImplementation(() => real() + skew);
+  return (minutes: number, turn: Turn): Turn =>
+    (messages) => {
+      skew += minutes * 60_000;
+      vi.setSystemTime(start + skew);
+      return turn(messages);
+    };
+};
+
 describe('stops at the step, time and money limits', () => {
-  test('after 60 steps there is one last turn, and a good finish there is kept', async () => {
-    const model = script([...NOTES, ...times(57, call('more')), fact('step 60', 'Still working.'), finish()]);
+  test('after 80 steps there is one last turn, and a good finish there is kept', async () => {
+    const model = script([...NOTES, ...times(77, call('more')), fact('step 80', 'Still working.'), finish()]);
 
     const { memory, steps } = await run(model);
 
-    expect(model.requests).toHaveLength(61);
-    expect(memory.facts.map((f) => f.topic)).toEqual(['what it is', 'step 60']);
-    expect(steps).toBeGreaterThanOrEqual(60);
-    expect(news(model.requests[59]!.messages, model.requests[60]!.messages)).toMatch(/last|limit/i);
+    expect(model.requests).toHaveLength(81);
+    expect(memory.facts.map((f) => f.topic)).toEqual(['what it is', 'step 80']);
+    expect(steps).toBe(81);
+    expect(news(model.requests[79]!.messages, model.requests[80]!.messages)).toMatch(/last|limit/i);
   });
 
   test('a model that never finishes fails after the last turn', async () => {
-    const model = script([...NOTES, ...times(80, call('more'))]);
+    const model = script([...NOTES, ...times(100, call('more'))]);
 
-    await expect(run(model)).rejects.toThrow(/step|limit/i);
-    expect(model.requests).toHaveLength(61);
+    await expect(run(model)).rejects.toThrow(/step limit/i);
+    expect(model.requests).toHaveLength(81);
   });
 
   test('money: at $0.50 there is one last turn to finish', async () => {
@@ -496,22 +587,6 @@ describe('stops at the step, time and money limits', () => {
     await expect(run(model)).rejects.toThrow(/task|step|limit/i);
     expect(model.requests).toHaveLength(4);
   });
-
-  // Moves the clock forward for the code under test; real timers keep running for the browser.
-  const clock = () => {
-    const real = performance.now.bind(performance);
-    let skew = 0;
-    const start = Date.now();
-    vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(start);
-    vi.spyOn(performance, 'now').mockImplementation(() => real() + skew);
-    return (minutes: number, turn: Turn): Turn =>
-      (messages) => {
-        skew += minutes * 60_000;
-        vi.setSystemTime(start + skew);
-        return turn(messages);
-      };
-  };
 
   test('time: after 15 minutes there is one last turn to finish', async () => {
     const after = clock();
@@ -561,6 +636,334 @@ describe('reports a model error with its message', () => {
   });
 });
 
+// --- checked notes ---
+// The result of the turn before request `i`.
+const lastResult = (model: ReturnType<typeof script>, i: number) => textOf(model.requests[i]!.messages.at(-1)!);
+const texts = (memory: Memory) => memory.facts.map((f) => [f.topic, f.text]);
+const QUILL = 'The Quill plan is for three people.';
+const BLORP = 'Open the Gronk shelf, then press Blorp.';
+const PHONED = 'Grumbles can be filed by telephone.';
+const notOnAPage = (quote: string) => `"${quote}" is not on any page you read`;
+
+describe('a save whose quote is not on any read page is refused', () => {
+  test('until the page with the quote has been read; a refused quote is not sent to the judge', async () => {
+    const save = fact('pricing', 'Quill is for three.', [QUILL]);
+    const model = script([save, ...NOTES, open('/pricing'), save, finish()]);
+
+    const { memory } = await run(model);
+
+    expect(lastResult(model, 1)).toContain(notOnAPage(QUILL));
+    expect(memory.facts.map((f) => f.topic)).toEqual(['what it is', 'pricing']);
+    expect(memory.facts[1]!.evidence).toEqual([{ url: at('/pricing'), quote: QUILL }]);
+    expect(model.judged).toHaveLength(3); // the two NOTES and the accepted pricing fact
+  });
+
+  test('when only one of its quotes is missing, which it names', async () => {
+    const missing = 'The Newt plan is free forever.';
+    const model = script([task('Invite a teammate', ['One', 'Two'], [QUOTE, missing]), ...NOTES, finish()]);
+
+    const { memory } = await run(model);
+
+    expect(lastResult(model, 1)).toContain(notOnAPage(missing));
+    expect(memory.tasks.map((t) => t.title)).toEqual(['File a grumble']);
+  });
+});
+
+describe('a quoted label matches the snapshot line it came from', () => {
+  test('as plain text, across the markup of an inline link', async () => {
+    const quote = 'Press the Gronk lever to close it';
+    const model = script([open('/labels'), fact('lever', 'The lever closes it.', [quote]), ...NOTES, finish()]);
+
+    const { memory } = await run(model);
+
+    expect(memory.facts[0]!.evidence).toEqual([{ url: at('/labels'), quote }]);
+  });
+
+  test('ignoring case, extra spaces and curly quote marks', async () => {
+    const quote = "the keeper's   WOBBLE list\nis checked";
+    const model = script([open('/labels'), fact('list', 'Checked weekly.', [quote]), ...NOTES, finish()]);
+
+    const { memory } = await run(model);
+
+    expect(memory.facts.map((f) => f.topic)).toEqual(['list', 'what it is']);
+    expect(memory.facts[0]!.evidence.map((e) => e.url)).toEqual([at('/labels')]);
+  });
+
+  test('but the markup itself is not page text', async () => {
+    let quote = '';
+    const copyMarkup: Turn = (messages) => {
+      quote = fromCode(messages).match(/"Gronk lever" (\[ref=\w+\] \[cursor=pointer\])/)![1]!;
+      return fact('markup', 'Not a fact.', [quote])(messages);
+    };
+    const model = script([open('/labels'), copyMarkup, ...NOTES, finish()]);
+
+    const { memory } = await run(model);
+
+    expect(lastResult(model, 2)).toContain(notOnAPage(quote));
+    expect(memory.facts.map((f) => f.topic)).toEqual(['what it is']);
+  });
+});
+
+describe("a quote with '...' or of one word is refused", () => {
+  // Apart from the cut one, every quote here is on a page that was read, so only the rule can refuse it.
+  test.each<[string, string[], RegExp]>([
+    ["a quote cut with '...'", ['The Quill plan ... three people.'], /copy without cutting/i],
+    ['one word', ['Wobblecounting'], /quote|word/i],
+    ['under 10 characters', ['help desk'], /give 1 to 3 quotes/i],
+    ['over 300 characters', [LONG.slice(0, 320)], /give 1 to 3 quotes/i],
+    ['no quote at all', [], /quote/i],
+    ['four quotes', [QUOTE, QUOTE, QUOTE, QUOTE], /quote/i],
+  ])('%s', async (_, quotes, reason) => {
+    const model = script([open('/pricing'), open('/words'), fact('bad', 'Refused.', quotes), ...NOTES, finish()]);
+
+    const { memory } = await run(model);
+
+    expect(lastResult(model, 3)).toMatch(reason);
+    expect(memory.facts.map((f) => f.topic)).toEqual(['what it is']);
+    expect(model.judged).toHaveLength(2);
+  });
+
+  test('a task follows the same rule', async () => {
+    const model = script([open('/words'), task('Count stock', ['One', 'Two'], ['Wobblecounting']), ...NOTES, finish()]);
+
+    const { memory } = await run(model);
+
+    expect(memory.tasks.map((t) => t.title)).toEqual(['File a grumble']);
+  });
+
+  test('10 characters in two words, 300 characters and three quotes are accepted', async () => {
+    const quotes = ['Quill plan', LONG.slice(0, 300), QUOTE];
+    const model = script([open('/pricing'), open('/words'), fact('edges', 'Kept.', quotes), ...NOTES, finish()]);
+
+    const { memory } = await run(model);
+
+    expect(memory.facts[0]!.evidence).toEqual([
+      { url: at('/pricing'), quote: quotes[0] },
+      { url: at('/words'), quote: quotes[1] },
+      { url: at('/words'), quote: quotes[2] },
+    ]);
+  });
+});
+
+describe("a judge scope 'product' with quotes from one url is refused and with two urls is saved", () => {
+  const judge: Judge = (text) => (text.includes('Every plan') ? { ...OK, scope: 'product' } : OK);
+  const RULE = 'a rule for the whole product needs quotes from 2 different pages';
+
+  test.each([
+    ['one quote', [QUILL]],
+    ['two quotes from the same page', [QUILL, QUOTE]],
+  ])('%s is refused', async (_, quotes) => {
+    const model = script([open('/pricing'), fact('plans', 'Every plan is for three.', quotes), ...NOTES, finish()], 0.001, { judge });
+
+    const { memory } = await run(model);
+
+    expect(lastResult(model, 2)).toContain(RULE);
+    expect(memory.facts.map((f) => f.topic)).toEqual(['what it is']);
+  });
+
+  test('quotes from two pages are saved', async () => {
+    const model = script(
+      [open('/pricing'), open('/help/grumbles'), fact('plans', 'Every plan is for three.', [QUILL, BLORP]), ...NOTES, finish()],
+      0.001,
+      { judge },
+    );
+
+    const { memory } = await run(model);
+
+    expect(memory.facts[0]).toEqual({
+      topic: 'plans',
+      text: 'Every plan is for three.',
+      evidence: [
+        { url: at('/pricing'), quote: QUILL },
+        { url: at('/help/grumbles'), quote: BLORP },
+      ],
+      scope: 'product',
+    });
+  });
+
+  test("a narrower scope needs only one page", async () => {
+    const model = script([...NOTES, finish()], 0.001, { judge: () => ({ ...OK, scope: 'kind of page' }) });
+
+    const { memory } = await run(model);
+
+    expect([...memory.facts, ...memory.tasks].map((n) => n.scope)).toEqual(['kind of page', 'kind of page']);
+  });
+});
+
+test('a refused replacement keeps the old note', async () => {
+  const judge: Judge = (text, n) => {
+    if (/Too wide|Wider step/.test(text)) return { ...OK, verdict: 'wider' };
+    if (text.includes('Judge down')) return down(text, n);
+    if (text.includes('Whole product')) return { ...OK, scope: 'product' };
+    return OK;
+  };
+  const model = script(
+    [
+      fact('pricing', 'Old price.'),
+      task('File a grumble'),
+      fact('pricing', 'Too wide.'),
+      task('File a grumble', ['Wider step', 'Another']),
+      fact('pricing', 'Unread.', ['never written on this site']),
+      fact('pricing', 'Judge down.'),
+      fact('pricing', 'Whole product.'),
+      finish(),
+    ],
+    0.001,
+    { judge },
+  );
+
+  const { memory } = await run(model);
+
+  expect(texts(memory)).toEqual([['pricing', 'Old price.']]);
+  expect(memory.tasks.map((t) => [t.title, t.steps])).toEqual([['File a grumble', ['Open the Gronk shelf', 'Press Blorp']]]);
+});
+
+describe('3 judge errors in a row end the run and a single judge error refuses the save', () => {
+  test.each<[string, Judge]>([
+    ['a failed call', down],
+    ['a reply that is not JSON', () => 'Looks fine to me.'],
+  ])('%s refuses the save and the run goes on', async (_, broken) => {
+    const judge: Judge = (text, n) => (n === 0 ? broken(text, n) : OK);
+    const model = script([fact('flaky', 'First try.'), ...NOTES, finish()], 0.001, { judge });
+
+    const { memory } = await run(model);
+
+    expect(lastResult(model, 1)).toContain('the check failed, try again');
+    expect(memory.facts.map((f) => f.topic)).toEqual(['what it is']);
+  });
+
+  test('the third in a row ends the run', async () => {
+    const model = script([fact('a', 'One.'), task('File a grumble'), fact('b', 'Three.'), finish()], 0.001, { judge: down });
+
+    await expect(run(model)).rejects.toThrow('judge unavailable');
+    expect(model.requests).toHaveLength(3);
+  });
+
+  test('errors with a good reply between them do not add up', async () => {
+    const judge: Judge = (text, n) => (n === 2 || n > 4 ? OK : down(text, n));
+    const saves = ['a', 'b', 'c', 'd', 'e', 'f'].map((topic) => fact(topic, 'Some fact.'));
+    const model = script([...saves, task('File a grumble'), finish()], 0.001, { judge });
+
+    const { memory } = await run(model);
+
+    expect(memory.facts.map((f) => f.topic)).toEqual(['c', 'f']);
+  });
+});
+
+describe('a quote from a page read 5 views ago is accepted and its url is that page', () => {
+  test('after the view itself has left the context', async () => {
+    const views = ['/view/1', '/view/2', '/view/3', '/words', '/labels'].map(open);
+    const model = script([open('/pricing'), ...views, fact('pricing', 'For three.', [QUILL]), ...NOTES, finish()]);
+
+    const { memory } = await run(model);
+
+    expect(everything(model.requests[6]!.messages)).not.toContain(QUILL);
+    expect(memory.facts[0]!.evidence).toEqual([{ url: at('/pricing'), quote: QUILL }]);
+  });
+
+  test('when the current page lacks the quote, the url is the latest page that had it', async () => {
+    const model = script([open('/view/1'), open('/view/2'), open('/short'), ...NOTES, finish()]);
+
+    const { memory } = await run(model);
+
+    expect(memory.facts[0]!.evidence).toEqual([{ url: at('/view/2'), quote: QUOTE }]);
+  });
+
+  test('a later part of a long page counts once shown, and not before', async () => {
+    const shown = 'Grumble number 450 is on the shelf.';
+    const unshown = 'Grumble number 899 is on the shelf.';
+    const model = script([
+      open('/long'),
+      call('more'),
+      open('/view/1'),
+      fact('unshown', 'Never read.', [unshown]),
+      fact('shown', 'Read.', [shown]),
+      ...NOTES,
+      finish(),
+    ]);
+
+    const { memory } = await run(model);
+
+    expect(lastResult(model, 4)).toContain(notOnAPage(unshown));
+    expect(memory.facts[0]!.evidence).toEqual([{ url: at('/long'), quote: shown }]);
+    expect(memory.facts.map((f) => f.topic)).toEqual(['shown', 'what it is']);
+  });
+});
+
+describe("a 'wider' verdict refuses with the judge's reason and a narrower note can then be saved", () => {
+  const REASON = 'The page limits telephoning to the Wombat plan.';
+  const phone = (text: string) => fact('phone', text, [PHONED]);
+
+  test.each(['wider', 'unsupported'] as const)("verdict '%s'", async (verdict) => {
+    const judge: Judge = (text) => (text.includes('every plan') ? { verdict, scope: 'page', reason: REASON } : OK);
+    const model = script(
+      [open('/limits'), phone('Any grumble can be phoned in on every plan.'), phone('Phoning is on Wombat.'), task('File a grumble'), finish()],
+      0.001,
+      { judge },
+    );
+
+    const { memory } = await run(model);
+
+    expect(lastResult(model, 2)).toContain(REASON);
+    expect(texts(memory)).toEqual([['phone', 'Phoning is on Wombat.']]);
+  });
+
+  test('the judge gets the note, and each quote with its url, the page title and the text around it', async () => {
+    vi.stubEnv('JUDGE_MODEL', undefined);
+    const model = script([open('/limits'), phone('Grumbles can be phoned in.'), open('/view/1'), task('File a grumble'), finish()]);
+
+    await run(model);
+
+    const [first, second] = model.judged;
+    expect(first!.model).toBe('anthropic/claude-haiku-5.5');
+    expect(first!.maxPrice).toEqual({ prompt: 0.2, completion: 1.0 });
+    const text = asked(first!);
+    expect(text).toContain('Grumbles can be phoned in.');
+    expect(text).toContain(PHONED);
+    expect(text).toContain(at('/limits'));
+    expect(text).toContain('Wombat ledger handbook'); // the title, which is nowhere in the page's body
+    expect(text).toMatch(/on the wombat plan only/i);
+    expect(text).not.toMatch(/far-before|far-after/i);
+    for (const part of ['File a grumble', 'Open the Gronk shelf', 'Press Blorp', QUOTE]) expect(asked(second!)).toContain(part);
+  });
+});
+
+describe('judge cost counts toward the money limit and the printed cost', () => {
+  const judge: Judge = (text) => (text.includes('Refused') ? { ...OK, verdict: 'wider' } : OK);
+  const SAVES = [fact('what it is', 'A help desk.'), task('File a grumble'), fact('extra', 'Refused.')];
+  // $0.20 a check and nothing a turn: the third check passes $0.50, and a judge call is not a step.
+  const paid = (turns: Turn[]) => script(turns, 0, { judge, judgeCost: 0.2 });
+
+  test('at $0.50 there is one last turn, refused checks being paid for too', async () => {
+    const model = paid([...SAVES, finish()]);
+
+    const { costUsd, steps } = await run(model);
+
+    expect(costUsd).toBeCloseTo(0.6, 10);
+    expect(steps).toBe(4);
+    expect(lastResult(model, 3)).toMatch(/money/i);
+  });
+
+  test('anything but a finish on that turn fails the run', async () => {
+    const model = paid([...SAVES, call('more'), finish()]);
+
+    await expect(run(model)).rejects.toThrow(/money/i);
+    expect(model.requests).toHaveLength(4);
+  });
+});
+
+test('the notes limit counts the notes text shown, not quotes or addresses', async () => {
+  // 12 facts of 600 characters are about 8,000 shown; with three long quotes each they would pass 12,000.
+  const quotes = [LONG.slice(0, 290), LONG.slice(300, 590), LONG.slice(600, 890)];
+  const saves = Array.from({ length: 12 }, (_, i) => fact(`topic ${i}`, 'x'.repeat(600), quotes));
+  const model = script([open('/words'), ...saves, task('File a grumble'), finish()]);
+
+  const { memory } = await run(model);
+
+  expect(memory.facts).toHaveLength(12);
+  expect(memory.facts.map((f) => f.evidence.length)).toEqual(Array(12).fill(3));
+});
+
 // --- the CLI ---
 // The real `node src/learn.ts <name> <url>` in its own process: real chat(), real browser, real memory folder.
 // Only the address of OpenRouter is swapped, by a preload, for a local server that runs the scripted fake model.
@@ -573,8 +976,8 @@ const PRELOAD = `data:text/javascript,${encodeURIComponent(`
   };
 `)}`;
 
-async function cli(args: string[], turns: Turn[], env: Record<string, string> = {}) {
-  const model = script(turns, 0.0123);
+async function cli(args: string[], turns: Turn[], env: Record<string, string> = {}, judging?: Parameters<typeof script>[2]) {
+  const model = script(turns, 0.0123, judging);
   const api = createServer((req, res) => {
     let body = '';
     req.on('data', (chunk) => (body += chunk));
@@ -598,7 +1001,7 @@ async function cli(args: string[], turns: Turn[], env: Record<string, string> = 
     });
   });
   await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
-  const { LEARN_MODEL: _, ...inherited } = process.env;
+  const { LEARN_MODEL: _, JUDGE_MODEL: _j, ...inherited } = process.env;
   const child = spawn(process.execPath, ['--import', PRELOAD, 'src/learn.ts', ...args], {
     cwd: AGENT,
     env: {
@@ -616,7 +1019,7 @@ async function cli(args: string[], turns: Turn[], env: Record<string, string> = 
   const code = await new Promise<number | null>((resolve) => child.on('close', resolve));
   api.closeAllConnections();
   await new Promise((resolve) => api.close(resolve));
-  return { code, stdout, stderr, requests: model.requests };
+  return { code, stdout, stderr, requests: model.requests, judged: model.judged };
 }
 
 const memoryFile = (name: string, ext = 'json') => new URL(`${name}.${ext}`, DIR);
@@ -628,9 +1031,16 @@ const oldMemory = (name: string, titles = ['File a grumble'], summary = 'Correct
   url: at('/'),
   learnedAt: '2026-12-01T10:00:00.000Z',
   model: 'old/model',
+  judge: 'old/judge',
   summary,
-  facts: [{ topic: 'what it is', text: 'A help desk.', source: at('/') }],
-  tasks: titles.map((title) => ({ title, steps: ['One', 'Two'], source: at('/'), status: 'read' as const })),
+  facts: [{ topic: 'what it is', text: 'A help desk.', evidence: [{ url: at('/'), quote: QUOTE }], scope: 'page' }],
+  tasks: titles.map((title) => ({
+    title,
+    steps: ['One', 'Two'],
+    evidence: [{ url: at('/'), quote: QUOTE }],
+    scope: 'page' as const,
+    status: 'read' as const,
+  })),
   gaps: [],
 });
 
@@ -793,6 +1203,32 @@ describe('a mostly failed or much smaller learn leaves the file unchanged', () =
     expect(read(old.name, 'prev.json')).toBe(old.current);
   });
 
+  test('404 and 500 pages reached by open are failed loads, and the model is told the status', async () => {
+    const old = seed();
+
+    const result = await cli([old.name, at('/')], [open('/gone/1'), open('/boom'), open('/gone/7'), ...GOOD()]);
+
+    expectReason(result, /3 of \d+ page loads failed/);
+    expectUntouched(old);
+    const shown = fromCode(result.requests.at(-1)!.messages);
+    expect(shown).toContain('HTTP 404:');
+    expect(fromCode(result.requests[2]!.messages)).toContain('HTTP 500:');
+  });
+
+  test('404 pages reached by click are failed loads too', async () => {
+    const old = seed();
+
+    // The start page loads (twice, at most); one open and two clicks end on a 404.
+    const result = await cli(
+      [old.name, at('/')],
+      [open('/gone/1'), click('link "Next gone"'), click('link "Next gone"'), ...GOOD()],
+    );
+
+    expect(hits).toContain('/gone/3');
+    expectReason(result, /3 of \d+ page loads failed/);
+    expectUntouched(old);
+  });
+
   test('under half as many tasks as the old memory, and it says so', async () => {
     const old = seed(FOUR);
 
@@ -829,5 +1265,629 @@ describe('two saves in one run keep the pre-run copy', () => {
     expect(second.code).toBe(0);
     expect(read(old.name, 'prev.json')).toBe(learned);
     expect(loadMemory(old.name).summary).toBe('Third time.');
+  });
+});
+
+describe('the saved memory has evidence with the right urls, plus scope and judge', () => {
+  const TURNS = () => [
+    open('/pricing'),
+    fact('pricing', 'For three.', [QUILL]),
+    open('/help/grumbles'),
+    task('File a grumble', ['Open the Gronk shelf', 'Press Blorp'], [BLORP, QUILL]),
+    finish(),
+  ];
+
+  test('in the file the CLI writes', async () => {
+    const name = newName();
+
+    const result = await cli([name, at('/')], TURNS());
+
+    expect(result.stderr).toBe('');
+    const saved = JSON.parse(read(name));
+    expect(saved.judge).toBe('anthropic/claude-haiku-5.5');
+    expect(saved.facts).toEqual([
+      { topic: 'pricing', text: 'For three.', evidence: [{ url: at('/pricing'), quote: QUILL }], scope: 'page' },
+    ]);
+    expect(saved.tasks).toEqual([
+      {
+        title: 'File a grumble',
+        steps: ['Open the Gronk shelf', 'Press Blorp'],
+        evidence: [
+          { url: at('/help/grumbles'), quote: BLORP },
+          { url: at('/pricing'), quote: QUILL },
+        ],
+        scope: 'page',
+        status: 'read',
+      },
+    ]);
+    expect(result.judged.map((r) => r.model)).toEqual(Array(2).fill('anthropic/claude-haiku-5.5'));
+  });
+
+  test('JUDGE_MODEL overrides the judge', async () => {
+    const name = newName();
+
+    const result = await cli([name, at('/')], TURNS(), { JUDGE_MODEL: 'fake/other-judge' });
+
+    expect(result.code).toBe(0);
+    expect(result.judged.map((r) => r.model)).toEqual(Array(2).fill('fake/other-judge'));
+    expect(loadMemory(name).judge).toBe('fake/other-judge');
+  });
+});
+
+describe('judge cost counts toward the money limit and the printed cost: the CLI', () => {
+  // 3 learner calls at $0.0123 and 2 checks at $0.05.
+  const PAID = { judgeCost: 0.05 };
+
+  test('a good run prints it', async () => {
+    const result = await cli([newName(), at('/')], GOOD(), {}, PAID);
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('$0.1369');
+  });
+
+  test('a failed run prints it', async () => {
+    const old = seed(FOUR);
+
+    const result = await cli([old.name, at('/')], learnTasks(FOUR.slice(0, 1)), {}, PAID);
+
+    expectReason(result, /tasks.*\$0\.1369/);
+    expectUntouched(old);
+  });
+
+  test('a judge that is down ends the run and the old memory stays', async () => {
+    const old = seed();
+
+    const result = await cli([old.name, at('/')], [...NOTES, fact('third', 'Three.'), finish()], {}, { judge: down });
+
+    expectReason(result, /judge unavailable/);
+    expectUntouched(old);
+  });
+});
+
+describe('a JSON typo gives the invalid-file error and learn leaves .prev.json unchanged; a v2-shaped file is backed up and replaced; a missing file still gives the AC8 message', () => {
+  // As the first version wrote it: a source on each note, no evidence, scope or judge.
+  const v2 = (name: string, titles = ['File a grumble']) =>
+    JSON.stringify({
+      name,
+      url: at('/'),
+      learnedAt: '2026-12-01T10:00:00.000Z',
+      model: 'old/model',
+      summary: 'Learned before notes were checked.',
+      facts: [{ topic: 'what it is', text: 'A help desk.', source: at('/') }],
+      tasks: titles.map((title) => ({ title, steps: ['One', 'Two'], source: at('/'), status: 'read' })),
+      gaps: [],
+    });
+
+  test.each([
+    ['a typo', '{"name": '],
+    ['an empty file', ''],
+  ])('%s stops learn before any model call', async (_, content) => {
+    const old = seed();
+    writeFileSync(memoryFile(old.name), content);
+
+    const result = await cli([old.name, at('/')], GOOD());
+
+    expectReason(result, new RegExp(`memory file agent/memory/${old.name}\\.json is invalid: .+; fix or delete it`));
+    expect(result.requests).toEqual([]);
+    expect(read(old.name)).toBe(content);
+    expect(read(old.name, 'prev.json')).toBe(old.previous);
+  });
+
+  test.each<[string, (name: string) => string]>([
+    ['a v2 file', (name) => v2(name)],
+    ['an empty object', () => '{}'],
+    ['JSON null', () => 'null'],
+    ['tasks that are not a list', () => '{"tasks": 7}'],
+  ])('%s is backed up and replaced', async (_, content) => {
+    const name = newName();
+    const before = content(name);
+    writeFileSync(memoryFile(name), before);
+
+    const result = await cli([name, at('/')], GOOD());
+
+    expect(result.stderr).toBe('');
+    expect(result.code).toBe(0);
+    expect(read(name, 'prev.json')).toBe(before);
+    const saved = loadMemory(name);
+    expect(saved.summary).toBe('A help desk for repair shops.');
+    expect(saved.tasks[0]!.evidence).toEqual([{ url: at('/'), quote: QUOTE }]);
+  });
+
+  test("a v2 file's task count still feeds the under-half check", async () => {
+    const name = newName();
+    const before = v2(name, FOUR);
+    writeFileSync(memoryFile(name), before);
+
+    const result = await cli([name, at('/')], learnTasks(FOUR.slice(0, 1)));
+
+    expectReason(result, /under half of the old 4/);
+    expect(read(name)).toBe(before);
+  });
+});
+
+// --- budget and last turn ---
+const WRAP = 'Wrap up now: save what is missing, then finish.';
+const lines = (model: ReturnType<typeof script>, i: number) => lastResult(model, i).split('\n');
+// The notes exactly as request `i` showed them to the model, which is what the status line counts.
+const notesShown = (model: ReturnType<typeof script>, i: number) =>
+  /^Saved notes: (.*)$/m.exec(textOf(model.requests[i]!.messages[1]!))![1]!.length.toLocaleString('en-US');
+const status = (step: number, cost: string, minutes: number, notes: string) =>
+  `Step ${step} of 80 | $${cost} of $0.50 | ${minutes} of 15 min | notes ${notes} of 12,000 characters`;
+
+describe('every result ends with the status line and the wrap-up line appears at 80%', () => {
+  test('after the start page, saves, a failed click, an idle turn and a refused finish', async () => {
+    const model = script(
+      [
+        fact('long', 'x'.repeat(6000)),
+        task('File a grumble'),
+        call('click', { ref: 'e999' }),
+        say('Let me think.'),
+        finish('Too early.', ['Invite a teammate']),
+        finish(),
+      ],
+      0.01,
+      { judgeCost: 0.02 },
+    );
+
+    await run(model);
+
+    // $0.01 a turn and $0.02 a check.
+    const costs = ['0.00', '0.03', '0.06', '0.07', '0.08', '0.09'];
+    expect(model.requests).toHaveLength(costs.length);
+    expect(costs.map((_, i) => lines(model, i).at(-1))).toEqual(
+      costs.map((cost, i) => status(i, cost, 0, notesShown(model, i))),
+    );
+    expect(notesShown(model, 1)).toMatch(/^6,\d{3}$/);
+    // The result itself is still there, above the status line.
+    expect(lastResult(model, 1)).toContain('saved');
+    expect(lastResult(model, 3)).toContain('no control e999');
+  });
+
+  test('the minutes are those since the run started', async () => {
+    const after = clock();
+    const model = script([after(4.2, NOTES[0]!), NOTES[1]!, finish()]);
+
+    await run(model);
+
+    expect(lines(model, 1).at(-1)).toBe(status(1, '0.00', 4, notesShown(model, 1)));
+  });
+
+  // Request `i` is the last one under 80% of the limit and request `i + 1` the first one over it.
+  const expectWrapFrom = (model: ReturnType<typeof script>, i: number) => {
+    expect(lines(model, i).at(-1)).toMatch(new RegExp(`^Step ${i} of 80 \\| .* characters$`));
+    expect(lastResult(model, i)).not.toContain('Wrap up');
+    expect(lines(model, i + 1).slice(-2)).toEqual([expect.stringMatching(`^Step ${i + 1} of 80 \\| `), WRAP]);
+  };
+
+  test('steps: from step 64', async () => {
+    const model = script([...NOTES, ...times(62, call('more')), finish()]);
+
+    await run(model);
+
+    expectWrapFrom(model, 63);
+  });
+
+  test('money: from $0.40', async () => {
+    // $0.09 a turn: $0.36 after four turns, $0.45 after five.
+    const model = script([...NOTES, ...times(3, call('more')), finish()], 0.09);
+
+    await run(model);
+
+    expectWrapFrom(model, 4);
+  });
+
+  test('time: from 12 minutes', async () => {
+    const after = clock();
+    const model = script([...NOTES, after(11, call('more')), after(2, call('more')), finish()]);
+
+    await run(model);
+
+    expectWrapFrom(model, 3);
+  });
+
+  test('notes: from 9,600 characters', async () => {
+    const model = script([fact('alpha', 'x'.repeat(9000)), fact('bravo', 'y'.repeat(700)), task('File a grumble'), finish()]);
+
+    await run(model);
+
+    expectWrapFrom(model, 1);
+  });
+});
+
+const TWO = ['File a grumble', 'Invite a teammate'];
+const TWO_SAVED = () => [fact('what it is', 'A help desk.'), ...TWO.map((title) => task(title))];
+
+describe('at the last turn a finish missing one main task is accepted when 2 tasks exist and that task is in gaps', () => {
+  const MAIN = [...TWO, 'Close a grumble'];
+  const expectGap = (memory: Memory) => {
+    expect(memory.summary).toBe('Partly learned.');
+    expect(memory.tasks.map((t) => t.title)).toEqual(TWO);
+    expect(memory.gaps).toEqual(['not learned: Close a grumble']);
+  };
+
+  test('at the money limit', async () => {
+    const model = script([...TWO_SAVED(), finish('Partly learned.', MAIN)], 0.2);
+
+    const { memory } = await run(model);
+
+    expectGap(memory);
+    expect(model.requests).toHaveLength(4);
+  });
+
+  test('at the step limit', async () => {
+    const model = script([...TWO_SAVED(), ...times(77, call('more')), finish('Partly learned.', MAIN)]);
+
+    const { memory } = await run(model);
+
+    expectGap(memory);
+    expect(model.requests).toHaveLength(81);
+  });
+
+  test('at the time limit', async () => {
+    const after = clock();
+    const model = script([...TWO_SAVED(), after(16, call('more')), finish('Partly learned.', MAIN)]);
+
+    const { memory } = await run(model);
+
+    expectGap(memory);
+  });
+
+  test('every missing task is a gap, and a title that only differs in case is not', async () => {
+    const main = ['FILE a  grumble', 'Invite a teammate', 'Close a grumble', 'Print a Wobble'];
+    const model = script([...TWO_SAVED(), finish('Partly learned.', main)], 0.2);
+
+    const { memory } = await run(model);
+
+    expect(memory.gaps).toEqual(['not learned: Close a grumble', 'not learned: Print a Wobble']);
+  });
+});
+
+describe('with under 2 tasks the last-turn finish fails and the old memory stays', () => {
+  // The judge's price puts the finish on the last turn: two checks at $0.30, or three at $0.20.
+  test.each<[string, () => Turn[], number, string[]]>([
+    ['one saved task', () => [...NOTES, finish('Partly.', TWO)], 0.3, ['File a grumble']],
+    [
+      'a second task of one step only',
+      () => [...NOTES, task('Invite a teammate', ['Press Blorp']), finish('Partly.', TWO)],
+      0.2,
+      ['File a grumble'],
+    ],
+    ['two tasks and no fact', () => [...TWO.map((t) => task(t)), finish('Partly.', [...TWO, 'Close a grumble'])], 0.3, []],
+  ])('%s', async (_, turns, judgeCost, listed) => {
+    const old = seed();
+    const script = turns();
+
+    const result = await cli([old.name, at('/')], script, {}, { judgeCost });
+
+    expect(result.requests).toHaveLength(script.length);
+    expectReason(result, /money limit.*finish refused/);
+    // The refusal says what is saved.
+    for (const title of listed) expect(result.stderr).toContain(title);
+    expectUntouched(old);
+    expect(existsSync(memoryFile(old.name, 'partial.json'))).toBe(false);
+  });
+});
+
+describe('a last-turn finish with gaps over an existing memory fails, keeps the old file and writes .partial.json', () => {
+  // Three checks at $0.20 put the finish on the last turn.
+  const PARTLY = () => [...TWO_SAVED(), finish('Partly learned.', FOUR)];
+  const PAID = { judgeCost: 0.2 };
+  const GAPS = ['not learned: Close a grumble', 'not learned: Print a Wobble'];
+
+  test('the reason names what was not learned and how to accept it', async () => {
+    const old = seed();
+
+    const result = await cli([old.name, at('/')], PARTLY(), {}, PAID);
+
+    expectReason(
+      result,
+      new RegExp(
+        `incomplete: not learned Close a grumble\\W+Print a Wobble; old memory kept; ` +
+          `delete agent/memory/${old.name}\\.json to accept it`,
+      ),
+    );
+    expectUntouched(old);
+    const partial = JSON.parse(read(old.name, 'partial.json'));
+    expect(partial.summary).toBe('Partly learned.');
+    expect(partial.tasks.map((t: Memory['tasks'][number]) => t.title)).toEqual(TWO);
+    expect(partial.gaps).toEqual(GAPS);
+  });
+
+  test('with no memory to protect, the same run is saved with its gaps', async () => {
+    const name = newName();
+
+    const result = await cli([name, at('/')], PARTLY(), {}, PAID);
+
+    expect(result.stderr).toBe('');
+    expect(result.code).toBe(0);
+    expect(loadMemory(name).gaps).toEqual(GAPS);
+    expect(loadMemory(name).tasks.map((t) => t.title)).toEqual(TWO);
+  });
+});
+
+describe('finish titles match ignoring case and spaces and a refusal lists the saved titles', () => {
+  test('in the finish and in the saved title', async () => {
+    const main = ['file a GRUMBLE', '  Invite   a teammate '];
+    const model = script([
+      fact('what it is', 'A help desk.'),
+      task('  File  a Grumble '),
+      task('Invite a teammate'),
+      finish('Matched.', main),
+      finish('Refused the first time.', ['  File  a Grumble ', 'Invite a teammate']),
+    ]);
+
+    const { memory } = await run(model);
+
+    expect(memory.summary).toBe('Matched.');
+    expect(memory.gaps).toEqual([]);
+    expect(model.requests).toHaveLength(4);
+  });
+
+  test('a different title is refused, with the missing and the saved titles', async () => {
+    const main = [...TWO, 'Close a grumble'];
+    const model = script([...TWO_SAVED(), finish('Too early.', main), task('Close a grumble'), finish('Done.', main)]);
+
+    const { memory } = await run(model);
+
+    for (const title of main) expect(lastResult(model, 4)).toContain(title);
+    expect(memory.summary).toBe('Done.');
+    expect(memory.gaps).toEqual([]);
+  });
+});
+
+// --- the trace ---
+const upTo = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
+const stepsOf = (trace: Line[]) => trace.map((line) => line.step);
+const toolsOf = (trace: Line[]) => trace.map((line) => line.tool);
+
+describe('a successful run leaves one line per step', () => {
+  test("with the step's tool, arguments, result, own cost and the judge's ruling", async () => {
+    const judge: Judge = (text) => ({ ...OK, reason: text.includes('For three.') ? 'Quill matches.' : 'Task matches.' });
+    const model = script(
+      [
+        open('/pricing'),
+        fact('pricing', 'For three.', [QUILL]),
+        call('click', { ref: 'e999' }),
+        say('Let me think.'),
+        task('File a grumble'),
+        finish(),
+      ],
+      0.01,
+      { judge, judgeCost: 0.02 },
+    );
+
+    const { costUsd } = await run(model);
+
+    const { trace } = model;
+    expect(stepsOf(trace)).toEqual(upTo(6));
+    // The fourth turn called no tool: it is a step all the same.
+    expect([0, 1, 2, 4, 5].map((i) => trace[i]!.tool)).toEqual(['open', 'save_fact', 'click', 'save_task', 'finish']);
+    expect([0, 1, 2].map((i) => JSON.parse(trace[i]!.args))).toEqual([
+      { url: at('/pricing') },
+      { topic: 'pricing', text: 'For three.', quotes: [QUILL] },
+      { ref: 'e999' },
+    ]);
+    expect(trace[1]!.result).toContain('saved');
+    expect(trace[2]!.result).toContain('no control e999');
+    expect(trace[4]!.result).toContain('saved');
+    // Each line has what that step cost, the judge's call included.
+    [0.01, 0.03, 0.01, 0.01, 0.03, 0.01].forEach((cost, i) => expect(trace[i]!.costUsd).toBeCloseTo(cost, 10));
+    expect(trace.reduce((sum, line) => sum + line.costUsd, 0)).toBeCloseTo(costUsd, 10);
+    expect(trace.map((line) => line.judge)).toEqual([
+      undefined,
+      { verdict: 'ok', reason: 'Quill matches.' },
+      undefined,
+      undefined,
+      { verdict: 'ok', reason: 'Task matches.' },
+      undefined,
+    ]);
+  });
+
+  test("a refused save keeps the judge's ruling and says why it was refused", async () => {
+    const judge: Judge = (text) => {
+      if (text.includes('Too wide')) return { ...OK, verdict: 'wider', reason: 'Only the Wombat plan.' };
+      if (text.includes('Whole product')) return { ...OK, scope: 'product', reason: 'It is stated.' };
+      return OK;
+    };
+    const model = script([fact('a', 'Too wide.'), fact('b', 'Whole product.'), ...NOTES, finish()], 0.001, { judge });
+
+    await run(model);
+
+    const { trace } = model;
+    expect(trace).toHaveLength(5);
+    expect(trace[0]!.judge).toEqual({ verdict: 'wider', reason: 'Only the Wombat plan.' });
+    expect(trace[0]!.result).toContain('Only the Wombat plan.');
+    // The judge said ok; the refusal is from the two-pages rule.
+    expect(trace[1]!.judge).toEqual({ verdict: 'ok', reason: 'It is stated.' });
+    expect(trace[1]!.result).toContain('a rule for the whole product needs quotes from 2 different pages');
+  });
+});
+
+describe('a failed run (limit, model error) leaves one line per step', () => {
+  test('a model error: the steps before it', async () => {
+    const broke: Turn = () => {
+      throw new Error('OpenRouter 402: Insufficient credits');
+    };
+    const model = script([...NOTES, broke]);
+
+    await expect(run(model)).rejects.toThrow('OpenRouter 402: Insufficient credits');
+
+    expect(stepsOf(model.trace)).toEqual([1, 2]);
+    expect(toolsOf(model.trace)).toEqual(['save_fact', 'save_task']);
+  });
+
+  test('the step limit', async () => {
+    const model = script([...NOTES, ...times(100, call('more'))]);
+
+    await expect(run(model)).rejects.toThrow(/step limit/i);
+
+    expect(stepsOf(model.trace)).toEqual(upTo(81));
+    expect(model.trace.at(-1)!.tool).toBe('more');
+  });
+
+  test('the money limit, with something other than a finish on the last turn', async () => {
+    const model = script([...NOTES, call('more'), fact('late', 'Too late.'), finish()], 0.2);
+
+    await expect(run(model)).rejects.toThrow(/money limit/i);
+
+    expect(stepsOf(model.trace)).toEqual(upTo(4));
+    expect(model.trace[3]!.tool).toBe('save_fact');
+    expect(JSON.parse(model.trace[3]!.args)).toEqual({ topic: 'late', text: 'Too late.', quotes: [QUOTE] });
+  });
+
+  test('a finish refused on the last turn', async () => {
+    const model = script([NOTES[0]!, call('more'), call('more'), finish()], 0.2);
+
+    await expect(run(model)).rejects.toThrow(/finish refused/);
+
+    expect(stepsOf(model.trace)).toEqual(upTo(4));
+    expect(model.trace[3]!.tool).toBe('finish');
+    expect(model.trace[3]!.result).toContain('finish refused');
+  });
+
+  test('a model that stops calling tools', async () => {
+    const model = script([...NOTES, ...times(3, say('Let me think.'))]);
+
+    await expect(run(model)).rejects.toThrow(/stopped calling tools/);
+
+    expect(stepsOf(model.trace)).toEqual(upTo(5));
+  });
+
+  test('a judge that is down, the step that ends the run included', async () => {
+    const model = script([fact('a', 'One.'), task('File a grumble'), fact('b', 'Three.')], 0.001, { judge: down });
+
+    await expect(run(model)).rejects.toThrow('judge unavailable');
+
+    expect(stepsOf(model.trace)).toEqual(upTo(3));
+    expect(toolsOf(model.trace)).toEqual(['save_fact', 'save_task', 'save_fact']);
+    for (const line of model.trace) expect(line.result).toContain('the check failed, try again');
+  });
+});
+
+describe('save and finish arguments are in full, others cut to 300 characters', () => {
+  const LONG_TEXT = 'grumble '.repeat(60);
+
+  test('save_fact, save_task and finish keep every character', async () => {
+    const saved = { topic: 'what it is', text: LONG_TEXT, quotes: [QUOTE] };
+    const how = { title: 'File a grumble', steps: [LONG_TEXT, 'Press Blorp'], quotes: [QUOTE] };
+    const done = { summary: LONG_TEXT, main_tasks: ['File a grumble'] };
+    const model = script([call('save_fact', saved), call('save_task', how), call('finish', done)]);
+
+    await run(model);
+
+    expect(model.trace.map((line) => line.args)).toEqual([saved, how, done].map((args) => JSON.stringify(args)));
+  });
+
+  test('the arguments of every other tool are cut', async () => {
+    const long = [
+      ['open', { url: at(`/pricing?shelf=${'a'.repeat(400)}`) }],
+      ['type', { ref: 'e999', text: LONG_TEXT }],
+      ['click', { ref: `e${'9'.repeat(400)}` }],
+      ['forget', { title: LONG_TEXT }],
+      ['publish_everything', { note: LONG_TEXT }],
+    ] as const;
+    const model = script([...long.map(([tool, args]) => call(tool, args)), ...NOTES, finish()]);
+
+    await run(model);
+
+    expect(model.trace.slice(0, 5).map((line) => [line.tool, line.args])).toEqual(
+      long.map(([tool, args]) => [tool, JSON.stringify(args).slice(0, 300)]),
+    );
+    expect(model.trace[0]!.args).toHaveLength(300);
+    // The finish of this run, the eighth step.
+    expect(model.trace).toHaveLength(8);
+    expect(JSON.parse(model.trace[7]!.args).main_tasks).toEqual(['File a grumble']);
+  });
+
+  test('results are cut too, a save or finish one included; the model is still told everything', async () => {
+    const reason = 'Only the Wombat plan says so. '.repeat(20);
+    const judge: Judge = (text) => (text.includes('Too wide') ? { ...OK, verdict: 'wider', reason } : OK);
+    const main = Array.from({ length: 10 }, (_, i) => `Missing task number ${i} about the Gronk shelf`);
+    const model = script([fact('a', 'Too wide.'), NOTES[0]!, finish('Too early.', main), ...NOTES, finish()], 0.001, { judge });
+
+    await run(model);
+
+    expect(model.trace[0]!.result).toHaveLength(300);
+    expect(model.trace[0]!.result).toMatch(/^refused: the note is wider: Only the Wombat plan says so\./);
+    expect(model.trace[2]!.result).toHaveLength(300);
+    expect(model.trace[2]!.result).toMatch(/^finish refused: /);
+    expect(lastResult(model, 1)).toContain(reason);
+    expect(lastResult(model, 3)).toContain(main[9]);
+  });
+});
+
+// The trace file of a CLI run, one JSON object per line.
+const traceFile = (name: string): Line[] =>
+  read(name, 'trace.jsonl')
+    .trimEnd()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+const STALE = `${JSON.stringify({ step: 99, tool: 'from-an-earlier-run', args: '', result: '', costUsd: 0 })}\n`;
+const brokeApi: Turn = () => {
+  throw new Error('Insufficient credits');
+};
+
+describe('a successful run leaves one line per step: the CLI', () => {
+  test('memory/<name>.trace.jsonl replaces the one of the last run', async () => {
+    const name = newName();
+    writeFileSync(memoryFile(name, 'trace.jsonl'), STALE);
+
+    const result = await cli([name, at('/')], GOOD());
+
+    expect(result.stderr).toBe('');
+    expect(result.code).toBe(0);
+    const trace = traceFile(name);
+    expect(stepsOf(trace)).toEqual([1, 2, 3]);
+    expect(toolsOf(trace)).toEqual(['save_fact', 'save_task', 'finish']);
+    expect(JSON.parse(trace[0]!.args)).toEqual({ topic: 'what it is', text: 'A help desk.', quotes: [QUOTE] });
+    for (const line of trace) expect(line.costUsd).toBeCloseTo(0.0123, 10);
+    expect(trace[0]!.judge).toEqual({ verdict: 'ok', reason: OK.reason });
+  });
+
+  test('each line is written as its step ends, not when the run does', async () => {
+    const name = newName();
+    let during = '';
+    const peek: Turn = (messages) => {
+      const file = memoryFile(name, 'trace.jsonl');
+      during = existsSync(file) ? readFileSync(file, 'utf8') : '';
+      return finish()(messages);
+    };
+
+    const result = await cli([name, at('/')], [...NOTES, peek]);
+
+    expect(result.code).toBe(0);
+    expect(during.split('\n').filter(Boolean).map((line) => JSON.parse(line).tool)).toEqual(['save_fact', 'save_task']);
+  });
+});
+
+describe('a failed run (limit, model error) leaves one line per step: the CLI', () => {
+  test('a model error keeps the file, and the old memory', async () => {
+    const old = seed();
+
+    const result = await cli([old.name, at('/')], [...NOTES, brokeApi]);
+
+    expectReason(result, 'OpenRouter 402: Insufficient credits');
+    expect(toolsOf(traceFile(old.name))).toEqual(['save_fact', 'save_task']);
+    expectUntouched(old);
+  });
+
+  test('a run stopped at a limit keeps the file', async () => {
+    const name = newName();
+
+    const result = await cli([name, at('/')], [...NOTES, ...times(40, call('more'))]);
+
+    expectReason(result, /money limit/);
+    expect(stepsOf(traceFile(name))).toEqual(upTo(42));
+  });
+
+  test('a run that fails before its first step does not leave the last one looking like its own', async () => {
+    const name = newName();
+    writeFileSync(memoryFile(name, 'trace.jsonl'), STALE);
+
+    const result = await cli([name, at('/')], [brokeApi]);
+
+    expectReason(result, 'Insufficient credits');
+    const file = memoryFile(name, 'trace.jsonl');
+    expect(existsSync(file) ? readFileSync(file, 'utf8') : '').toBe('');
   });
 });

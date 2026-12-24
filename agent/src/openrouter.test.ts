@@ -217,3 +217,98 @@ describe('costUsd from usage, and from tokens times the ceiling when absent', ()
     expect((await chat('fake/model', ASK, PRICE)).costUsd).toBeCloseTo(AT_CEILING, 10);
   });
 });
+
+describe('a hanging request is aborted after the timeout and retried once', () => {
+  const TIMEOUT_MS = 120_000;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    // Node's AbortSignal.timeout runs on an internal timer that fake timers do not reach, so it is
+    // rebuilt on setTimeout, aborting with the same TimeoutError as the real one.
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError')), ms);
+      return controller.signal;
+    });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  type Fetch = (...args: Parameters<typeof fetch>) => Promise<Response>;
+
+  // As the real fetch does: no reply, and a rejection with the signal's reason only if it is aborted.
+  const hangs: Fetch = (_, init) =>
+    new Promise((_resolve, reject) => {
+      const signal = init?.signal;
+      signal?.addEventListener('abort', () => reject(signal.reason));
+    });
+  // The status line and headers arrive, then the body stalls; aborting the request errors the body.
+  const stalls: Fetch = async (_, init) => {
+    const signal = init?.signal;
+    const stream = new ReadableStream({
+      start(controller) {
+        signal?.addEventListener('abort', () => controller.error(signal.reason));
+      },
+    });
+    return new Response(stream, { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+
+  const script = (...steps: Fetch[]) => {
+    for (const step of steps) fetchMock.mockImplementationOnce(step);
+    fetchMock.mockImplementation(async () => {
+      throw new Error('more requests than the test expected');
+    });
+  };
+  const signalOf = (i: number) => fetchMock.mock.calls[i]![1]!.signal!;
+
+  test.each<[string, Fetch]>([
+    ['no reply at all', hangs],
+    ['a body that never finishes', stalls],
+  ])('%s: aborted at 120 s, not before, and the second try succeeds', async (_, first) => {
+    script(first, async () => ok('Second try.'));
+
+    const result = chat('fake/model', ASK, PRICE);
+    result.catch(() => {}); // awaited below; this only stops an early rejection being reported as unhandled
+
+    await vi.advanceTimersByTimeAsync(TIMEOUT_MS - 1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(signalOf(0)?.aborted).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(signalOf(0).aborted).toBe(true);
+    // Each request has its own time limit; the retry does not start out aborted.
+    expect(signalOf(1).aborted).toBe(false);
+    expect((await result).message.content).toBe('Second try.');
+    expect((await sent(1)).body).toEqual((await sent(0)).body);
+  });
+
+  test('a second timeout is thrown, and there is no third request', async () => {
+    script(hangs, hangs, async () => ok('Too late.'));
+
+    const result = chat('fake/model', ASK, PRICE);
+    const rejected = result.catch((error: Error) => error);
+
+    await vi.advanceTimersByTimeAsync(TIMEOUT_MS);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(TIMEOUT_MS);
+
+    expect(await rejected).toHaveProperty('message', expect.stringMatching(/time(d )?out/i));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  test('a timeout after a 5xx is the second failure, so it is not retried again', async () => {
+    script(async () => fail(503, 'No provider available'), hangs, async () => ok('Too late.'));
+
+    const result = chat('fake/model', ASK, PRICE);
+    const rejected = result.catch((error: Error) => error);
+
+    await vi.advanceTimersByTimeAsync(TIMEOUT_MS);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(signalOf(1)?.aborted).toBe(true);
+
+    expect(await rejected).toHaveProperty('message', expect.stringMatching(/time(d )?out/i));
+  });
+});

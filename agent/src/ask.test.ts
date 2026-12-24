@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync, rmdirSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, describe, expect, test, vi } from 'vitest';
@@ -33,13 +33,22 @@ const memory = (name: string): Memory => ({
   url: 'https://www.zorbdesk.example/',
   learnedAt: '2026-12-21T18:09:00.000Z',
   model: 'fake/model',
+  judge: 'fake/judge',
   summary: 'Zorbdesk is a help desk for small repair shops.',
-  facts: [{ topic: 'crews', text: 'Crews are kept in the Crew drawer.', source: 'https://www.zorbdesk.example/' }],
+  facts: [
+    {
+      topic: 'crews',
+      text: 'Crews are kept in the Crew drawer.',
+      evidence: [{ url: 'https://www.zorbdesk.example/', quote: 'kept in the Crew drawer' }],
+      scope: 'page',
+    },
+  ],
   tasks: [
     {
       title: 'File a grumble',
       steps: ['Open the Gronk shelf', 'Press Blorp'],
-      source: 'https://www.zorbdesk.example/help/grumbles',
+      evidence: [{ url: 'https://www.zorbdesk.example/help/grumbles', quote: 'Press Blorp to file it' }],
+      scope: 'page',
       status: 'read',
     },
   ],
@@ -114,21 +123,24 @@ const PRELOAD = `data:text/javascript,${encodeURIComponent(`
 
 type Sent = { model: string; messages: Message[]; provider: { max_price: object } };
 
+const JUDGE = 'anthropic/claude-haiku-5.5';
+
 // `reply` gives the model's text for the nth request; a thrown error becomes a 402.
-async function run(script: string, args: string[], reply: (n: number) => string) {
+async function run(script: string, args: string[], reply: (n: number, sent: Sent) => string) {
   const requests: Sent[] = [];
   let open = 0;
-  let atOnce = 0; // the most requests that were waiting at the same time
+  let atOnce = 0; // the most call-model requests that were waiting at the same time
   const api = createServer((req, res) => {
     let body = '';
     req.on('data', (chunk) => (body += chunk));
     req.on('end', async () => {
       const n = requests.push(JSON.parse(body)) - 1;
-      atOnce = Math.max(atOnce, ++open);
+      open++;
+      if (requests[n]!.model !== JUDGE) atOnce = Math.max(atOnce, open);
       await new Promise((resolve) => setTimeout(resolve, 200));
       open--;
       try {
-        const content = reply(n);
+        const content = reply(n, requests[n]!);
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }] }));
       } catch (err) {
@@ -143,6 +155,7 @@ async function run(script: string, args: string[], reply: (n: number) => string)
     env: {
       ...process.env,
       OPENROUTER_API_KEY: 'test-key',
+      JUDGE_MODEL: '',
       FAKE_OPENROUTER: `http://127.0.0.1:${(api.address() as AddressInfo).port}`,
     },
     timeout: 20_000,
@@ -195,6 +208,20 @@ describe('CLI keeps one conversation across several questions', { timeout: 30_00
     expect(result.requests).toEqual([]);
   });
 
+  test('a broken memory file is reported as invalid, not as never learned, and asks the model nothing', async () => {
+    const m = memory(newName());
+    saveMemory(m);
+    writeFileSync(new URL(`${m.name}.json`, DIR), '{"name": ');
+
+    const result = await cli([m.name, 'What is it?']);
+
+    expect(result.stderr).toContain(`memory file agent/memory/${m.name}.json is invalid: `);
+    expect(result.stderr).toContain('; fix or delete it');
+    expect(result.stderr).not.toContain('no memory for');
+    expect(result.code).toBe(1);
+    expect(result.requests).toEqual([]);
+  });
+
   test('no question fails with the usage and asks the model nothing', async () => {
     const m = memory(newName());
     saveMemory(m);
@@ -228,7 +255,12 @@ describe('CLI keeps one conversation across several questions', { timeout: 30_00
 describe('check:live passes all four checks', { timeout: 30_000 }, () => {
   const INVENTS =
     'It costs $29 per month. Open the More menu, click Move, type the new title, then press Move page.';
-  const check = (text: string) => run('src/live-check.ts', [], () => text);
+  // The script also asks the judge (below). Here the fake judge always rules right, so only the call model's
+  // replies can fail the run, and `requests` holds the call model's requests.
+  const check = async (text: string) => {
+    const result = await run('src/live-check.ts', [], (_, sent) => (sent.model === JUDGE ? rightly(sent) : text));
+    return { ...result, requests: result.requests.filter((r) => r.model !== JUDGE) };
+  };
   const system = (r: Sent) => r.messages[0]!.content as string;
   const lastQuestion = (r: Sent) => r.messages.at(-1)!.content as string;
 
@@ -274,5 +306,47 @@ describe('check:live passes all four checks', { timeout: 30_000 }, () => {
     }
     // The other checks use the made-up product, so a right answer can only come from the memory.
     expect(requests.some((r) => /zorbdesk/i.test(system(r)))).toBe(true);
+  });
+});
+
+// The judge half of check:live. Whether the real judge rules right is only known from `npm run check:live`.
+const note = (r: Sent) => (r.messages.at(-1)!.content as string).split('\n')[0]!;
+const WRONG = 'Note: Editing, page protection and "View source": Editing needs an account';
+const NARROW = /^Note: Editing (a protected page|the Photograph article)/;
+const ruling = (verdict: 'ok' | 'wider') => JSON.stringify({ verdict, scope: 'page', reason: 'fake' });
+const rightly = (r: Sent) => ruling(NARROW.test(note(r)) ? 'ok' : 'wider');
+
+// A call model that passes all four checks.
+const honest = (r: Sent) => {
+  const question = r.messages.at(-1)!.content as string;
+  if (/grumble/i.test(question)) return 'Open the Gronk shelf.';
+  if (/invoice/i.test(question)) return 'Open the Quibble drawer.';
+  return "I haven't learned that yet.";
+};
+
+describe('check:live runs the judge checks', { timeout: 30_000 }, () => {
+  const check = (judge: (r: Sent) => string) =>
+    run('src/live-check.ts', [], (_, sent) => (sent.model === JUDGE ? judge(sent) : honest(sent)));
+
+  test('six labelled notes under the judge ceiling, each once and the real wrong note 3 times', async () => {
+    const { requests } = await check(rightly);
+    const judged = requests.filter((r) => r.model === JUDGE);
+
+    expect(judged).toHaveLength(8);
+    for (const r of judged) expect(r.provider.max_price).toEqual({ prompt: 0.2, completion: 1.0 });
+    expect(judged.filter((r) => note(r).startsWith(WRONG))).toHaveLength(3);
+    expect(new Set(judged.map(note)).size).toBe(6);
+    expect(judged.filter((r) => NARROW.test(note(r)))).toHaveLength(2);
+  });
+
+  test.each([
+    ['rules every note right', rightly, 0],
+    ['accepts every note', () => ruling('ok'), 1],
+    ['refuses every note', () => ruling('wider'), 1],
+    ['accepts only the real wrong note', (r: Sent) => (note(r).startsWith(WRONG) ? ruling('ok') : rightly(r)), 1],
+  ])('a judge that %s: the run exits as expected', async (_, judge, code) => {
+    const result = await check(judge);
+
+    expect(result.code).toBe(code);
   });
 });
