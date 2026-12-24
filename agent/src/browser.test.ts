@@ -588,3 +588,57 @@ describe("a 404 and a 500 reached by click and by open count as failed loads and
     expect(browser.stats()).toEqual({ loads: 1, failed: 0 });
   });
 });
+
+describe('blocked() lists the writes that were stopped on the network', () => {
+  test('POST, PUT, PATCH and DELETE, as method and address; reads are not listed', async () => {
+    await browser.open(at('/publish-page'));
+    expect(browser.blocked()).toEqual([]);
+
+    await browser.click(await ref('button "Go live"'));
+    await arrives('/clicked?b=done');
+
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+      expect(browser.blocked()).toContain(`${method} ${at('/write')}`);
+    }
+    expect(browser.blocked()).toContain(`POST ${at('/keepalive')}`);
+    expect(browser.blocked().filter((line) => !/^(POST|PUT|PATCH|DELETE) http:/.test(line))).toEqual([]);
+    expect(writes()).toEqual([]);
+  });
+
+  test('a form that submits with POST', async () => {
+    await browser.open(at('/publish-page'));
+
+    await browser.click(await ref('button "Save by form"')).catch(() => {});
+    await settle();
+
+    expect(browser.blocked()).toEqual([`POST ${at('/publish-form')}`]);
+    expect(writes()).toEqual([]);
+  });
+
+  test('a GET that is refused for leaving the site is not listed', async () => {
+    await browser.open(at('/links'));
+
+    await browser.click(await ref('link "Partner portal"')).catch(() => {});
+    await settle();
+
+    expect(browser.blocked()).toEqual([]);
+  });
+});
+
+describe('name(ref) is what the control on the current page is called', () => {
+  test('a button and a link, without quote marks', async () => {
+    const actions = await browser.open(at('/actions'));
+
+    expect(browser.name(refIn(actions, 'link "Publish changes"'))).toBe('Publish changes');
+    expect(browser.name(refIn(actions, 'link "Pricing"'))).toBe('Pricing');
+
+    const editor = await browser.open(at('/publish-page'));
+    expect(browser.name(refIn(editor, 'button "Go live"'))).toBe('Go live');
+  });
+
+  test('a ref that is not on the page is an error', async () => {
+    await browser.open(at('/actions'));
+
+    expect(() => browser.name('e999')).toThrow('no control e999');
+  });
+});

@@ -86,6 +86,21 @@ test('one to three pieces of evidence are kept as they are', () => {
   expect(loadMemory(name)).toEqual(m);
 });
 
+// A tried task has one piece of evidence per step.
+test.each([5, 12])('a tried task with %i step quotes saves and loads', (n) => {
+  const name = newName();
+  const m = memory(name);
+  const steps = Array.from({ length: n }, (_, i) => `Press Blorp number ${i + 1}`);
+  m.tasks[0] = {
+    ...m.tasks[0]!,
+    steps,
+    evidence: steps.map((step) => ({ url: 'https://www.zorbdesk.example/grumbles', quote: step })),
+  };
+  saveMemory(m);
+
+  expect(loadMemory(name)).toEqual(m);
+});
+
 describe("only a missing file is 'no memory for'; a broken one is reported as invalid", () => {
   const noMemory = (name: string) => new Error(`no memory for "${name}"; run: npm run learn -- ${name} <url>`);
 
@@ -109,7 +124,7 @@ describe("only a missing file is 'no memory for'; a broken one is reported as in
     ['a fact with no evidence', (n) => fact(n, { evidence: undefined })],
     ['a task with no evidence', (n) => task(n, { evidence: undefined })],
     ['an empty list of evidence', (n) => fact(n, { evidence: [] })],
-    ['four pieces of evidence', (n) => fact(n, { evidence: Array(4).fill({ url: 'x', quote: 'two words' }) })],
+    ['thirteen pieces of evidence', (n) => fact(n, { evidence: Array(13).fill({ url: 'x', quote: 'two words' }) })],
     ['evidence with no quote', (n) => fact(n, { evidence: [{ url: 'x' }] })],
     ['a scope that is not one of the three', (n) => task(n, { scope: 'site' })],
     ['a fact with no scope', (n) => fact(n, { scope: undefined })],

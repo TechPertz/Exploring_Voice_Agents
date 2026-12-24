@@ -37,6 +37,9 @@ const tidy = (snapshot: string) =>
     )
     .join('\n');
 
+// What is on screen, without the refs and focus marks that change although nothing happened.
+const shown = (snapshot: string) => snapshot.replace(/ \[(active|ref=\w+)\]/g, '');
+
 // What the control is called in the snapshot: its name or text, else the text inside it.
 function label(snapshot: string, ref: string): string {
   const lines = snapshot.split('\n');
@@ -64,6 +67,9 @@ export async function openBrowser(site: string) {
   const context = await browser.newContext({ serviceWorkers: 'block', acceptDownloads: false });
   await context.addInitScript(INIT);
   await context.routeWebSocket(/.*/, (ws) => ws.close());
+  const blocked: string[] = []; // writes stopped here, as 'POST https://...'
+  let submits = 0; // blocked writes that were loading a new page
+  let stopped: string | undefined; // the write that kept the last action from doing its job
   await context.route('**/*', (route) => {
     const request = route.request();
     let top = request.isNavigationRequest();
@@ -73,6 +79,10 @@ export async function openBrowser(site: string) {
       // A new window's first request has no frame yet; it is a top-level one.
     }
     const read = ['GET', 'HEAD', 'OPTIONS'].includes(request.method());
+    if (!read) {
+      blocked.push(`${request.method()} ${request.url()}`);
+      if (top) submits++;
+    }
     // 'aborted' leaves the current page on screen instead of an error page.
     return read && (!top || onSite(request.url())) ? route.continue() : route.abort('aborted');
   });
@@ -136,10 +146,16 @@ export async function openBrowser(site: string) {
     return status >= 400 ? `HTTP ${status}: ${text}` : text;
   };
 
-  const act = async (action: () => Promise<unknown>) => {
+  // Sites also POST in the background (analytics, autosave), so a blocked write fails an action only if it was
+  // loading a new page, or if the action left the screen as it was.
+  const act = async (action: () => Promise<unknown>, mustChange = true) => {
+    const [writes, loading, before] = [blocked.length, submits, shown(snapshot)];
+    stopped = undefined;
     await action();
     await settle();
-    return look();
+    const text = await look();
+    if (submits > loading || (mustChange && shown(snapshot) === before)) stopped = blocked[writes];
+    return text;
   };
 
   return {
@@ -148,9 +164,12 @@ export async function openBrowser(site: string) {
     url: () => page.url(),
     title: () => page.title(),
     stats: () => ({ loads, failed }),
+    blocked: () => [...blocked],
+    stopped: () => stopped,
+    name: (ref: string) => label(snapshot, ref).replace(/^"(.*)"$/, '$1'),
     async open(url: string) {
       if (!onSite(url)) throw new Error(`refused: only http(s) pages of the product site can be opened, not ${url}`);
-      return act(() => page.goto(url));
+      return act(() => page.goto(url), false);
     },
     async click(ref: string) {
       const name = label(snapshot, ref);
