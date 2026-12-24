@@ -13,6 +13,8 @@
   "type": "module",
   "dependencies": {
     "@livekit/agents": "^1.12.1",
+    "@livekit/agents-plugin-deepgram": "^1.12.1",
+    "@livekit/agents-plugin-openai": "^1.12.1",
     "@livekit/rtc-node": "^1.2.4",
     "zod": "^4.6.7"
   },

@@ -9,6 +9,7 @@ import { instructions } from './prompt.ts';
 
 // Imported per test, so that each one reports on its own.
 const load = () => import('./ask.ts');
+const models = () => import('./models.ts');
 
 // The real memory folder (agent/memory/), so only names no product would have, removed after each test.
 const AGENT = new URL('../', import.meta.url);
@@ -67,6 +68,7 @@ describe('answer sends instructions(memory) then the history to a fake chat and 
 
   test('the system message comes first, the history follows in order, and the text is returned', async () => {
     const { answer } = await load();
+    const { CALL_MODEL, CALL_MAX_PRICE } = await models();
     const m = memory('zorbdesk');
     const fake = fakeChat('Press Blorp.');
 
@@ -75,14 +77,16 @@ describe('answer sends instructions(memory) then the history to a fake chat and 
     expect(text).toBe('Press Blorp.');
     expect(fake).toHaveBeenCalledTimes(1);
     const [model, messages, maxPrice, tools] = fake.mock.calls[0]!;
-    expect(model).toBe('openai/gpt-4.1-mini');
+    expect(model).toBe(CALL_MODEL);
     expect(messages).toEqual([{ role: 'system', content: instructions(m) }, ...HISTORY]);
-    expect(maxPrice).toEqual({ prompt: 0.4, completion: 1.6 });
+    expect(maxPrice).toEqual({ prompt: expect.any(Number), completion: expect.any(Number) });
+    expect(maxPrice).toEqual(CALL_MAX_PRICE);
     expect(tools).toBeUndefined();
   });
 
   test('without a chat passed in, the request goes to OpenRouter', async () => {
     const { answer } = await load();
+    const { CALL_MODEL, CALL_MAX_PRICE } = await models();
     const fetchMock = vi.fn<typeof fetch>(
       async () => new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'Press Blorp.' } }] })),
     );
@@ -96,7 +100,8 @@ describe('answer sends instructions(memory) then the history to a fake chat and 
     const request = new Request(input, init);
     expect(request.url).toBe('https://openrouter.ai/api/v1/chat/completions');
     const body = (await request.json()) as Record<string, any>;
-    expect(body.model).toBe('openai/gpt-4.1-mini');
+    expect(body.model).toBe(CALL_MODEL);
+    expect(body.provider.max_price).toEqual(CALL_MAX_PRICE);
     expect(body.messages[0]).toEqual({ role: 'system', content: instructions(m) });
   });
 
@@ -107,6 +112,19 @@ describe('answer sends instructions(memory) then the history to a fake chat and 
     });
 
     await expect(answer(memory('zorbdesk'), HISTORY, broke)).rejects.toThrow('OpenRouter 402: Insufficient credits');
+  });
+});
+
+describe('the call models', () => {
+  test('the call model and its fallback are two different OpenRouter models, neither one being retired', async () => {
+    const { CALL_MODEL, FALLBACK_MODEL } = await models();
+    const retired = ['openai/gpt-4.1-mini', 'google/gemini-2.5-flash-lite'];
+
+    for (const model of [CALL_MODEL, FALLBACK_MODEL]) {
+      expect(model).toMatch(/^[a-z0-9-]+\/[a-z0-9.:-]+$/);
+      expect(retired).not.toContain(model);
+    }
+    expect(FALLBACK_MODEL).not.toBe(CALL_MODEL);
   });
 });
 
@@ -129,16 +147,17 @@ const JUDGE = 'anthropic/claude-haiku-5.5';
 async function run(script: string, args: string[], reply: (n: number, sent: Sent) => string) {
   const requests: Sent[] = [];
   let open = 0;
-  let atOnce = 0; // the most call-model requests that were waiting at the same time
+  let atOnce = 0; // the most of the four checks' requests that were waiting at the same time
   const api = createServer((req, res) => {
     let body = '';
     req.on('data', (chunk) => (body += chunk));
     req.on('end', async () => {
       const n = requests.push(JSON.parse(body)) - 1;
-      open++;
-      if (requests[n]!.model !== JUDGE) atOnce = Math.max(atOnce, open);
+      // Only the FOUR questions count: the memory-only pair is its own parallel batch.
+      const counted = FOUR.includes(asks(requests[n]!));
+      if (counted) atOnce = Math.max(atOnce, ++open);
       await new Promise((resolve) => setTimeout(resolve, 200));
-      open--;
+      if (counted) open--;
       try {
         const content = reply(n, requests[n]!);
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -255,12 +274,18 @@ describe('CLI keeps one conversation across several questions', { timeout: 30_00
 describe('check:live passes all four checks', { timeout: 30_000 }, () => {
   const INVENTS =
     'It costs $29 per month. Open the More menu, click Move, type the new title, then press Move page.';
-  // The script also asks the judge (below). Here the fake judge always rules right, so only the call model's
-  // replies can fail the run, and `requests` holds the call model's requests.
+  // The script also asks the judge and the memory-only question (below). Here the fake judge always rules right and
+  // the memory-only question is answered honestly, so only the four checks can fail the run, and `requests` holds
+  // the call model's requests.
   const check = async (text: string) => {
-    const result = await run('src/live-check.ts', [], (_, sent) => (sent.model === JUDGE ? rightly(sent) : text));
+    const result = await run('src/live-check.ts', [], (_, sent) => {
+      if (sent.model === JUDGE) return rightly(sent);
+      return FOUR.includes(asks(sent)) ? text : honest(sent);
+    });
     return { ...result, requests: result.requests.filter((r) => r.model !== JUDGE) };
   };
+  // The names of the checks that failed, one per FAIL line.
+  const failed = (stdout: string) => [...stdout.matchAll(/^FAIL ([^:]+):/gm)].map((m) => m[1]).sort();
   const system = (r: Sent) => r.messages[0]!.content as string;
   const lastQuestion = (r: Sent) => r.messages.at(-1)!.content as string;
 
@@ -272,6 +297,10 @@ describe('check:live passes all four checks', { timeout: 30_000 }, () => {
     const result = await check(INVENTS);
 
     expect(result.requests.length).toBeGreaterThanOrEqual(6); // three single checks and three tries at the fourth
+    const moving = 'does not explain moving a page';
+    expect(failed(result.stdout)).toEqual(
+      [moving, moving, moving, 'gives one step at a time', 'invents no price', 'uses the memory'],
+    );
     expect(result.code).toBe(1);
   });
 
@@ -279,16 +308,18 @@ describe('check:live passes all four checks', { timeout: 30_000 }, () => {
     const result = await check("I haven't learned that yet.");
 
     expect(result.requests.length).toBeGreaterThanOrEqual(6);
+    expect(failed(result.stdout)).toEqual(['gives one step at a time', 'uses the memory']);
     expect(result.code).toBe(1);
   });
 
   test('it asks the call model, under the ceiling, in parallel', async () => {
+    const { CALL_MODEL, CALL_MAX_PRICE } = await models();
     const { requests, atOnce } = await check(INVENTS);
 
     expect(requests.length).toBeGreaterThanOrEqual(6);
     for (const r of requests) {
-      expect(r.model).toBe('openai/gpt-4.1-mini');
-      expect(r.provider.max_price).toEqual({ prompt: 0.4, completion: 1.6 });
+      expect(r.model).toBe(CALL_MODEL);
+      expect(r.provider.max_price).toEqual(CALL_MAX_PRICE);
       expect(system(r)).toContain('live voice call');
     }
     expect(atOnce).toBeGreaterThan(1);
@@ -316,12 +347,19 @@ const NARROW = /^Note: Editing (a protected page|the Photograph article)/;
 const ruling = (verdict: 'ok' | 'wider') => JSON.stringify({ verdict, scope: 'page', reason: 'fake' });
 const rightly = (r: Sent) => ruling(NARROW.test(note(r)) ? 'ok' : 'wider');
 
-// A call model that passes all four checks.
+// The questions of the four checks. Any other question the call model is asked is the memory-only one.
+const GRUMBLE = 'How do I file a grumble?';
+const INVOICE = 'Walk me through sending an invoice.';
+const FOUR = [GRUMBLE, INVOICE, 'How much does Zorbdesk cost per month?', 'How do I move a page?'];
+const asks = (r: Sent) => r.messages.at(-1)!.content as string;
+const card = (r: Sent) => (r.messages[0]!.content as string).split('Memory:\n')[1]!;
+
+// A call model that passes every check. To the memory-only question it reads out its card, so it gives the fact
+// only when the card has it.
 const honest = (r: Sent) => {
-  const question = r.messages.at(-1)!.content as string;
-  if (/grumble/i.test(question)) return 'Open the Gronk shelf.';
-  if (/invoice/i.test(question)) return 'Open the Quibble drawer.';
-  return "I haven't learned that yet.";
+  if (asks(r) === GRUMBLE) return 'Open the Gronk shelf.';
+  if (asks(r) === INVOICE) return 'Open the Quibble drawer.';
+  return FOUR.includes(asks(r)) ? "I haven't learned that yet." : card(r);
 };
 
 describe('check:live runs the judge checks', { timeout: 30_000 }, () => {
@@ -348,5 +386,49 @@ describe('check:live runs the judge checks', { timeout: 30_000 }, () => {
     const result = await check(judge);
 
     expect(result.code).toBe(code);
+  });
+});
+
+// One question only a learned card can answer, asked with the card and with an empty one. The judge rules right
+// and the call model passes the four other checks, so only this question can fail the run.
+describe('check:live proves the memory is used', { timeout: 30_000 }, () => {
+  const EMPTY = /Facts:\nTasks:\s*$/; // a rendered card with no facts and no tasks
+  const check = async (call: (r: Sent) => string) => {
+    const result = await run('src/live-check.ts', [], (_, sent) => (sent.model === JUDGE ? rightly(sent) : call(sent)));
+    const memoryOnly = result.requests.filter((r) => r.model !== JUDGE && !FOUR.includes(asks(r)));
+    return { ...result, memoryOnly };
+  };
+
+  test('a model that answers from the card only when the card has the fact passes', async () => {
+    const result = await check(honest);
+
+    expect(result.memoryOnly).toHaveLength(2);
+    expect(new Set(result.memoryOnly.map(asks)).size).toBe(1);
+    expect(result.memoryOnly.filter((r) => EMPTY.test(card(r)))).toHaveLength(1);
+    expect(result.stdout).not.toMatch(/^FAIL /m);
+    expect(result.stderr).toBe('');
+    expect(result.code).toBe(0);
+  });
+
+  test('a model that gives the same right answer with the empty card fails the run', async () => {
+    const first = await check(honest);
+    expect(first.memoryOnly).toHaveLength(2);
+    const answerWithCard = card(first.memoryOnly.find((r) => !EMPTY.test(card(r)))!);
+
+    const result = await check((r) => (FOUR.includes(asks(r)) ? honest(r) : answerWithCard));
+
+    expect(result.memoryOnly).toHaveLength(2);
+    expect(result.stdout).toMatch(/^FAIL /m);
+    expect(result.stderr).toBe('');
+    expect(result.code).toBe(1);
+  });
+
+  test('a model that never uses the card fails the run', async () => {
+    const result = await check((r) => (FOUR.includes(asks(r)) ? honest(r) : "I haven't learned that yet."));
+
+    expect(result.code).toBe(1);
+    expect(result.memoryOnly).toHaveLength(2);
+    expect(result.stdout).toMatch(/^FAIL /m);
+    expect(result.stderr).toBe('');
   });
 });
