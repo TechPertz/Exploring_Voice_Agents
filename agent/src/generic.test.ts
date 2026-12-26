@@ -2,15 +2,21 @@ import { spawn } from 'node:child_process';
 import { readFileSync, readdirSync, rmSync, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 import { loadMemory } from './memory.ts';
 import type { Message } from './openrouter.ts';
 
+// What these tests spend is made up: it goes to a throwaway ledger, never the real one, and never runs out.
+process.env.SPEND_LEDGER = join(tmpdir(), `zz-spend-generic-${process.pid}.jsonl`);
+process.env.SPEND_CAP_USD = '1000';
+
 // AC6: nothing in the code is about one product; any name and URL is learned the same way.
 vi.setConfig({ testTimeout: 90_000 });
 
-// The two live checks name the product they grade; nothing the product runs on may.
-const LIVE_CHECKS = ['live-check.ts', 'learn-check.ts'];
+// The live checks, and the answer checks they share, name the product they grade; nothing the product runs on may.
+const LIVE_CHECKS = ['live-check.ts', 'learn-check.ts', 'answer-checks.ts', 'call-check.ts'];
 
 describe('no product-specific text in agent/src outside tests and live-check.ts', () => {
   test("no source file mentions 'wikipedia', in any case", () => {

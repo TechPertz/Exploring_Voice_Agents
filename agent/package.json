@@ -7,8 +7,10 @@
     "typecheck": "tsc --noEmit",
     "learn": "node --env-file=.env.local src/learn.ts",
     "ask": "node --env-file=.env.local src/ask.ts",
+    "trial:call": "node --env-file=.env.local src/call-trial.ts",
     "check:live": "node --env-file=.env.local src/live-check.ts",
-    "check:learn": "node --env-file=.env.local src/learn-check.ts"
+    "check:learn": "node --env-file=.env.local src/learn-check.ts",
+    "check:call": "node --env-file=.env.local src/call-check.ts"
   },
   "type": "module",
   "dependencies": {
@@ -16,6 +18,8 @@
     "@livekit/agents-plugin-deepgram": "^1.12.1",
     "@livekit/agents-plugin-openai": "^1.12.1",
     "@livekit/rtc-node": "^1.2.4",
+    "livekit-server-sdk": "^2.20.0",
+    "openai": "^6.49.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {

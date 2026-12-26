@@ -2,12 +2,18 @@ import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 import { openBrowser } from './browser.ts';
 import { learn } from './learn.ts';
 import { loadMemory, saveMemory, type Memory } from './memory.ts';
-import { CALL_MODEL } from './models.ts';
+import { CALL_MAX_PRICE } from './models.ts';
 import type { Message, Tool, chat } from './openrouter.ts';
+
+// What these tests spend is made up: it goes to a throwaway ledger, never the real one, and never runs out.
+process.env.SPEND_LEDGER = join(tmpdir(), `zz-spend-learn-${process.pid}.jsonl`);
+process.env.SPEND_CAP_USD = '1000';
 
 // A scripted fake model drives the real browser over a made-up local site, Zorbdesk.
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 30_000 });
@@ -207,7 +213,8 @@ function script(turns: Turn[], costUsd = 0.001, { judge = (() => OK) as Judge, j
     if (!tools.length && !asked(sent).startsWith('Note: ')) {
       checked.push(sent);
       if (!stage.check) throw new Error('test: no self-check scripted');
-      const kind = model === CALL_MODEL ? 'answer' : asked(sent).startsWith('Summary: ') ? 'questions' : 'grade';
+      // An answer is told by the call's price ceiling: the call model can also be the judge's model.
+      const kind = sent.maxPrice?.completion === CALL_MAX_PRICE.completion ? 'answer' : asked(sent).startsWith('Summary: ') ? 'questions' : 'grade';
       return { message: { role: 'assistant', content: stage.check(kind, sent) }, costUsd: stage.checkCost ?? 0.001 };
     }
     if (!tools.length) {

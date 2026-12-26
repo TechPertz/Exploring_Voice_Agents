@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { answer } from './ask.ts';
-import { answered, unfence } from './judge.ts';
+import { answered, grader, unfence } from './judge.ts';
 import type { Memory } from './memory.ts';
 import type { chat } from './openrouter.ts';
 
@@ -44,7 +44,7 @@ export async function unanswered(
   for (const question of questions) {
     const reply = await answer(memory, [{ role: 'user', content: question }], counted);
     // The judge is asked even when the reply admits it; its pass does not count then.
-    const ok = await answered(question, reply, { chat: counted, model: deps.judge }).then(
+    const ok = await answered(question, reply, { chat: counted, model: grader(deps.judge) }).then(
       (ruling) => ruling.answered,
       () => false,
     );
