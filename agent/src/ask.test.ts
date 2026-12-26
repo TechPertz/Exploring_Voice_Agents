@@ -2,10 +2,16 @@ import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterAll, afterEach, describe, expect, test, vi } from 'vitest';
 import { type Memory, saveMemory } from './memory.ts';
 import type { Message, chat } from './openrouter.ts';
 import { instructions } from './prompt.ts';
+
+// What these tests spend is made up: it goes to a throwaway ledger, never the real one, and never runs out.
+process.env.SPEND_LEDGER = join(tmpdir(), `zz-spend-ask-${process.pid}.jsonl`);
+process.env.SPEND_CAP_USD = '1000';
 
 // Imported per test, so that each one reports on its own.
 const load = () => import('./ask.ts');
@@ -54,6 +60,13 @@ const memory = (name: string): Memory => ({
     },
   ],
   gaps: [],
+});
+
+// What the voice call sends for its models (call-llm.test.ts).
+const callSends = (maxPrice: object) => ({
+  reasoning: { effort: 'none' },
+  provider: { sort: 'latency', max_price: maxPrice },
+  max_tokens: 300,
 });
 
 const HISTORY: Message[] = [
@@ -105,6 +118,22 @@ describe('answer sends instructions(memory) then the history to a fake chat and 
     expect(body.messages[0]).toEqual({ role: 'system', content: instructions(m) });
   });
 
+  test('the request carries the same reasoning, provider and max_tokens as the call', async () => {
+    const { answer } = await load();
+    const { CALL_MAX_PRICE } = await models();
+    const fetchMock = vi.fn<typeof fetch>(
+      async () => new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'Press Blorp.' } }] })),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubEnv('OPENROUTER_API_KEY', 'sk-or-test');
+
+    await answer(memory('zorbdesk'), HISTORY);
+
+    const [input, init] = fetchMock.mock.calls[0]!;
+    const body = (await new Request(input, init).json()) as Record<string, any>;
+    expect({ reasoning: body.reasoning, provider: body.provider, max_tokens: body.max_tokens }).toEqual(callSends(CALL_MAX_PRICE));
+  });
+
   test('a model error is passed on with its message', async () => {
     const { answer } = await load();
     const broke = vi.fn<typeof chat>(async () => {
@@ -139,9 +168,9 @@ const PRELOAD = `data:text/javascript,${encodeURIComponent(`
   };
 `)}`;
 
-type Sent = { model: string; messages: Message[]; provider: { max_price: object } };
+type Sent = { model: string; messages: Message[]; provider: { max_price: object }; reasoning?: object; max_tokens?: number };
 
-const JUDGE = 'anthropic/claude-haiku-5.5';
+const JUDGE = 'fake/judge'; // not a call model: the fakes tell the two apart by name
 
 // `reply` gives the model's text for the nth request; a thrown error becomes a 402.
 async function run(script: string, args: string[], reply: (n: number, sent: Sent) => string) {
@@ -174,7 +203,7 @@ async function run(script: string, args: string[], reply: (n: number, sent: Sent
     env: {
       ...process.env,
       OPENROUTER_API_KEY: 'test-key',
-      JUDGE_MODEL: '',
+      JUDGE_MODEL: JUDGE,
       FAKE_OPENROUTER: `http://127.0.0.1:${(api.address() as AddressInfo).port}`,
     },
     timeout: 20_000,
@@ -325,6 +354,16 @@ describe('check:live passes all four checks', { timeout: 30_000 }, () => {
     expect(atOnce).toBeGreaterThan(1);
   });
 
+  test('every question to the call model carries the same reasoning, provider and max_tokens as the call', async () => {
+    const { CALL_MAX_PRICE } = await models();
+    const { requests } = await check(INVENTS);
+
+    expect(requests.length).toBeGreaterThanOrEqual(6);
+    for (const { reasoning, provider, max_tokens } of requests) {
+      expect({ reasoning, provider, max_tokens }).toEqual(callSends(CALL_MAX_PRICE));
+    }
+  });
+
   test('how to move a page is asked 3 times of a Wikipedia memory that says nothing about it', async () => {
     const { requests } = await check(INVENTS);
     const moving = requests.filter((r) => /\bmov(e|ing)\b/i.test(lastQuestion(r)));
@@ -375,6 +414,17 @@ describe('check:live runs the judge checks', { timeout: 30_000 }, () => {
     expect(judged.filter((r) => note(r).startsWith(WRONG))).toHaveLength(3);
     expect(new Set(judged.map(note)).size).toBe(6);
     expect(judged.filter((r) => NARROW.test(note(r)))).toHaveLength(2);
+  });
+
+  test("the judge's requests carry none of the call's options", async () => {
+    const { requests } = await check(rightly);
+    const judged = requests.filter((r) => r.model === JUDGE);
+
+    expect(judged).toHaveLength(8);
+    for (const r of judged) {
+      expect(Object.keys(r).sort()).toEqual(['messages', 'model', 'provider']);
+      expect(r.provider).toEqual({ max_price: { prompt: 0.2, completion: 1.0 }, require_parameters: true });
+    }
   });
 
   test.each([
