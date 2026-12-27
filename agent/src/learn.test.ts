@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 import { openBrowser } from './browser.ts';
-import { learn } from './learn.ts';
+import { learn, learnCommand } from './learn.ts';
 import { loadMemory, saveMemory, type Memory } from './memory.ts';
 import { CALL_MAX_PRICE } from './models.ts';
 import type { Message, Tool, chat } from './openrouter.ts';
@@ -567,23 +567,67 @@ const clock = () => {
     };
 };
 
-describe('stops at the step, time and money limits', () => {
-  test('after 80 steps there is one last turn, and a good finish there is kept', async () => {
-    const model = script([...NOTES, ...times(77, call('more')), fact('step 80', 'Still working.'), finish()]);
+// A save that counts but changes nothing.
+const FORGET = call('forget', { title: 'nothing saved' });
+
+describe('stops at the step, save, time and money limits', () => {
+  test('after 60 browsing steps there is one last turn, saves not counted, and a good finish there is kept', async () => {
+    const model = script([...NOTES, ...times(59, call('more')), fact('step 59', 'Still working.'), call('more'), finish()]);
 
     const { memory, steps } = await run(model);
 
-    expect(model.requests).toHaveLength(81);
-    expect(memory.facts.map((f) => f.topic)).toEqual(['what it is', 'step 80']);
-    expect(steps).toBe(81);
-    expect(news(model.requests[79]!.messages, model.requests[80]!.messages)).toMatch(/last|limit/i);
+    expect(model.requests).toHaveLength(64);
+    expect(memory.facts.map((f) => f.topic)).toEqual(['what it is', 'step 59']);
+    expect(steps).toBe(64);
+    expect(lastResult(model, 62)).not.toMatch(/limit is reached/i);
+    expect(lastResult(model, 63)).toMatch(/step limit is reached/i);
+    expect(lastResult(model, 63)).toContain('Step 60 of 60 | saves 3 of 50 |');
   });
 
   test('a model that never finishes fails after the last turn', async () => {
     const model = script([...NOTES, ...times(100, call('more'))]);
 
     await expect(run(model)).rejects.toThrow(/step limit/i);
-    expect(model.requests).toHaveLength(81);
+    expect(model.requests).toHaveLength(63); // 2 saves, 60 browsing steps and the last turn
+  });
+
+  // 2 accepted, then 12 each of: accepted, refused, forget and unreadable.
+  const FIFTY = () => [
+    ...NOTES,
+    ...times(12, fact('again', 'Same.')),
+    ...times(12, fact('nowhere', 'Unread.', ['never written on this site'])),
+    ...times(12, FORGET),
+    ...times(12, call('save_fact', '{"topic": ')),
+  ];
+
+  test('50 saves reaches the limit, refused saves and forgets counted, and a finish on the last turn is kept', async () => {
+    const model = script([...FIFTY(), finish()]);
+
+    const { memory } = await run(model);
+
+    expect(model.requests).toHaveLength(51);
+    expect(memory.summary).toBe('A help desk for repair shops.');
+    expect(lastResult(model, 49)).not.toMatch(/limit is reached/i);
+    expect(lastResult(model, 50)).toMatch(/saves? limit is reached/i);
+    expect(lastResult(model, 50)).toContain('Step 0 of 60 | saves 50 of 50 |');
+  });
+
+  test('saves: anything but a finish on the last turn fails the run', async () => {
+    const model = script([...FIFTY(), fact('late', 'Too late.'), finish()]);
+
+    await expect(run(model)).rejects.toThrow(/saves? limit/i);
+    expect(model.requests).toHaveLength(51);
+  });
+
+  test('saves: at 49 the run goes on, and the 50th is still carried out', async () => {
+    const model = script([...NOTES, ...times(47, FORGET), call('more'), fact('later', 'Still working.'), finish()]);
+
+    const { memory } = await run(model);
+
+    expect(memory.facts.map((f) => f.topic)).toEqual(['what it is', 'later']);
+    expect(lastResult(model, 50)).not.toMatch(/limit is reached/i);
+    expect(lastResult(model, 50)).toContain('| saves 49 of 50 |');
+    expect(lastResult(model, 51)).toContain('| saves 50 of 50 |');
   });
 
   test('money: at $0.50 there is one last turn to finish', async () => {
@@ -772,7 +816,65 @@ describe("a quote with '...' or of one word is refused", () => {
       { url: at('/pricing'), quote: quotes[0] },
       { url: at('/words'), quote: quotes[1] },
       { url: at('/words'), quote: quotes[2] },
+      { url: at('/pricing'), quote: quotes[2] },
+      { url: at('/'), quote: quotes[2] },
     ]);
+  });
+});
+
+describe('a task takes up to 8 quotes, about one per step, and a fact up to 3', () => {
+  // All on /words, each different.
+  const PER_STEP = Array.from({ length: 9 }, (_, i) => `shelf ${i} holds grumbles`);
+  const STEPS = Array.from({ length: 8 }, (_, i) => `Count shelf ${i}`);
+
+  test('a task with 8 quotes is saved with all of them, each checked by the judge', async () => {
+    const quotes = PER_STEP.slice(0, 8);
+    const model = script([
+      open('/words'),
+      task('Count stock', STEPS, quotes),
+      fact('what it is', 'A help desk.'),
+      task('File a grumble'),
+      finish(),
+    ]);
+
+    const { memory } = await run(model);
+
+    expect(lastResult(model, 2)).toMatch(/\bsaved\b/);
+    const saved = memory.tasks.find((t) => t.title === 'Count stock');
+    expect(saved?.steps).toEqual(STEPS);
+    expect(saved?.evidence).toEqual(quotes.map((quote) => ({ url: at('/words'), quote })));
+    for (const quote of quotes) expect(asked(model.judged[0]!)).toContain(`"${quote}"`);
+  });
+
+  test('a task with 9 quotes is refused, and a fact still with 4, before the judge is asked', async () => {
+    const model = script([
+      open('/words'),
+      task('Count stock', STEPS, PER_STEP),
+      fact('shelves', 'They hold grumbles.', PER_STEP.slice(0, 4)),
+      ...NOTES,
+      finish(),
+    ]);
+
+    const { memory } = await run(model);
+
+    expect(lastResult(model, 2)).toContain('refused: give 1 to 8 quotes');
+    expect(lastResult(model, 3)).toContain('refused: give 1 to 3 quotes');
+    expect(memory.tasks.map((t) => t.title)).toEqual(['File a grumble']);
+    expect(memory.facts.map((f) => f.topic)).toEqual(['what it is']);
+    expect(model.judged).toHaveLength(2);
+  });
+
+  test('each save tool tells the model its own number of quotes', async () => {
+    const model = script([...NOTES, finish()]);
+
+    await run(model);
+
+    const about = (name: string): string =>
+      (model.requests[0]!.tools.find((t) => t.function.name === name)!.function.parameters as any).properties.quotes
+        .description;
+    expect(about('save_task')).toMatch(/\b8\b/);
+    expect(about('save_fact')).toMatch(/\b3\b/);
+    expect(about('save_fact')).not.toMatch(/\b8\b/);
   });
 });
 
@@ -782,7 +884,7 @@ describe("a judge scope 'product' with quotes from one url is refused and with t
 
   test.each([
     ['one quote', [QUILL]],
-    ['two quotes from the same page', [QUILL, QUOTE]],
+    ['two quotes from the same page', [QUILL, 'Quill plan']],
   ])('%s is refused', async (_, quotes) => {
     const model = script([open('/pricing'), fact('plans', 'Every plan is for three.', quotes), ...NOTES, finish()], 0.001, { judge });
 
@@ -892,12 +994,12 @@ describe('a quote from a page read 5 views ago is accepted and its url is that p
     expect(memory.facts[0]!.evidence).toEqual([{ url: at('/pricing'), quote: QUILL }]);
   });
 
-  test('when the current page lacks the quote, the url is the latest page that had it', async () => {
+  test('when the current page lacks the quote, every page that had it is kept, the latest first', async () => {
     const model = script([open('/view/1'), open('/view/2'), open('/short'), ...NOTES, finish()]);
 
     const { memory } = await run(model);
 
-    expect(memory.facts[0]!.evidence).toEqual([{ url: at('/view/2'), quote: QUOTE }]);
+    expect(memory.facts[0]!.evidence).toEqual(['/view/2', '/view/1', '/'].map((p) => ({ url: at(p), quote: QUOTE })));
   });
 
   test('a later part of a long page counts once shown, and not before', async () => {
@@ -995,6 +1097,78 @@ test('the notes limit counts the notes text shown, not quotes or addresses', asy
   expect(memory.facts.map((f) => f.evidence.length)).toEqual(Array(12).fill(3));
 });
 
+describe('turns that call no counted tool cannot loop forever', () => {
+  test.each<[string, Turn[]]>([
+    ['a finish refused every time', times(300, finish('Again.'))],
+    ['an unknown tool every time', times(300, call('publish_everything'))],
+    ['no tool and a refused finish in turn', Array.from({ length: 300 }, (_, i) => (i % 2 ? finish('Again.') : say('Hm.')))],
+  ])('%s: the run is ended, with every turn traced', async (_, turns) => {
+    const model = script(turns, 0);
+
+    const error = await run(model).then(
+      () => undefined,
+      (err: Error) => err,
+    );
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error!.message).not.toMatch(/^test: /); // ended by the code, not by the script running out
+    expect(model.requests.length).toBeLessThan(300);
+    expect(model.trace).toHaveLength(model.requests.length);
+  });
+});
+
+// --- refusal replies ---
+const EXAMPLE = /\bexample\b|\be\.g\./i;
+
+describe('a refused save names the rule it broke, with a correct example', () => {
+  const judge: Judge = (text) => {
+    if (text.includes('Too wide')) return { ...OK, verdict: 'wider', reason: 'Only one plan.' };
+    if (text.includes('Whole product')) return { ...OK, scope: 'product' };
+    return OK;
+  };
+
+  test.each<[string, Turn, string]>([
+    ['a quote on no read page', fact('bad', 'Refused.', [QUILL]), notOnAPage(QUILL)],
+    ["a quote cut with '...'", fact('bad', 'Refused.', ['a help desk ... repair shops']), 'copy without cutting'],
+    ['a quote of one word', fact('bad', 'Refused.', ['Wobblecounting']), 'give 1 to 3 quotes'],
+    ['a task quote on no read page', task('Count stock', ['One', 'Two'], [QUILL]), notOnAPage(QUILL)],
+    ['a note wider than its quotes', fact('bad', 'Too wide.'), 'the note is wider: Only one plan.'],
+    ['a whole-product rule from one page', fact('bad', 'Whole product.'), 'needs quotes from 2 different pages'],
+    ['notes that would be too long', fact('bad', 'x'.repeat(13_000)), 'notes are limited to'],
+  ])('%s', async (_, save, rule) => {
+    const model = script([save, ...NOTES, finish()], 0.001, { judge });
+
+    await run(model);
+
+    expect(lastResult(model, 1)).toContain(rule);
+    expect(lastResult(model, 1)).toMatch(EXAMPLE);
+    // An accepted save needs no example.
+    expect(lastResult(model, 2)).toContain('saved');
+    expect(lastResult(model, 2)).not.toMatch(EXAMPLE);
+  });
+
+  test.each<[string, (title: string, quote: string) => Turn]>([
+    ['fact', (title, quote) => fact(title, 'Refused.', [quote])],
+    ['task', (title, quote) => task(title, ['One', 'Two'], [quote])],
+  ])('the third refusal of one %s title says drop it or read another page', async (_, save) => {
+    const model = script([
+      save('Ledger', QUILL),
+      save('Ledger', 'Wobblecounting'),
+      save('Crew', QUILL), // another title has its own count
+      save('Ledger', 'never written on this site'),
+      ...NOTES,
+      finish(),
+    ]);
+
+    await run(model);
+
+    for (const i of [1, 2, 3]) expect(lastResult(model, i)).not.toMatch(/\bdrop\b/i);
+    expect(lastResult(model, 4)).toContain(notOnAPage('never written on this site'));
+    expect(lastResult(model, 4)).toMatch(/\bdrop\b/i);
+    expect(lastResult(model, 4)).toMatch(/another page/i);
+  });
+});
+
 // --- the CLI ---
 // The real `node src/learn.ts <name> <url>` in its own process: real chat(), real browser, real memory folder.
 // Only the address of OpenRouter is swapped, by a preload, for a local server that runs the scripted fake model.
@@ -1009,11 +1183,13 @@ const PRELOAD = `data:text/javascript,${encodeURIComponent(`
 
 async function cli(args: string[], turns: Turn[], env: Record<string, string> = {}, judging?: Parameters<typeof script>[2]) {
   const model = script(turns, 0.0123, judging);
+  const bodies: { model: string; messages: Message[]; tools?: Tool[]; reasoning?: object }[] = []; // as sent
   const api = createServer((req, res) => {
     let body = '';
     req.on('data', (chunk) => (body += chunk));
     req.on('end', async () => {
       const sent = JSON.parse(body);
+      bodies.push(sent);
       // A real model takes a moment, which also lets the browser finish showing a failed load.
       await new Promise((resolve) => setTimeout(resolve, 300));
       try {
@@ -1051,7 +1227,7 @@ async function cli(args: string[], turns: Turn[], env: Record<string, string> = 
   api.closeAllConnections();
   await new Promise((resolve) => api.close(resolve));
   const { requests, judged, tried, checked } = model;
-  return { code, stdout, stderr, requests, judged, tried, checked };
+  return { code, stdout, stderr, requests, judged, tried, checked, bodies };
 }
 
 const memoryFile = (name: string, ext = 'json') => new URL(`${name}.${ext}`, DIR);
@@ -1443,8 +1619,11 @@ const lines = (model: ReturnType<typeof script>, i: number) => lastResult(model,
 // The notes exactly as request `i` showed them to the model, which is what the status line counts.
 const notesShown = (model: ReturnType<typeof script>, i: number) =>
   /^Saved notes: (.*)$/m.exec(textOf(model.requests[i]!.messages[1]!))![1]!.length.toLocaleString('en-US');
-const status = (step: number, cost: string, minutes: number, notes: string) =>
-  `Step ${step} of 80 | $${cost} of $0.50 | ${minutes} of 15 min | notes ${notes} of 12,000 characters`;
+const status = (step: number, saves: number, cost: string, minutes: number, notes: string) =>
+  `Step ${step} of 60 | saves ${saves} of 50 | $${cost} of $0.50 | ${minutes} of 15 min | notes ${notes} of 12,000 characters`;
+// The two counts on the status line of request `i`, as [browsing steps, saves].
+const counts = (model: ReturnType<typeof script>, i: number) =>
+  /^Step (\d+) of 60 \| saves (\d+) of 50 \| /.exec(lines(model, i).findLast((l) => l.startsWith('Step '))!)?.slice(1).map(Number);
 
 describe('every result ends with the status line and the wrap-up line appears at 80%', () => {
   test('after the start page, saves, a failed click, an idle turn and a refused finish', async () => {
@@ -1463,16 +1642,48 @@ describe('every result ends with the status line and the wrap-up line appears at
 
     await run(model);
 
-    // $0.01 a turn and $0.02 a check.
+    // $0.01 a turn and $0.02 a check. Only the click is a step; the idle turn and the finish are neither.
+    const used = [[0, 0], [0, 1], [0, 2], [1, 2], [1, 2], [1, 2]] as const;
     const costs = ['0.00', '0.03', '0.06', '0.07', '0.08', '0.09'];
     expect(model.requests).toHaveLength(costs.length);
     expect(costs.map((_, i) => lines(model, i).at(-1))).toEqual(
-      costs.map((cost, i) => status(i, cost, 0, notesShown(model, i))),
+      costs.map((cost, i) => status(used[i]![0], used[i]![1], cost, 0, notesShown(model, i))),
     );
     expect(notesShown(model, 1)).toMatch(/^6,\d{3}$/);
     // The result itself is still there, above the status line.
     expect(lastResult(model, 1)).toContain('saved');
     expect(lastResult(model, 3)).toContain('no control e999');
+  });
+
+  test('browsing and saves are counted separately, refused saves too, and finish counts as neither', async () => {
+    const model = script([
+      open('/'),
+      call('more'),
+      call('screenshot'),
+      call('click', { ref: 'e999' }),
+      call('type', { ref: 'e999', text: 'grumble' }),
+      ...NOTES,
+      call('forget', { title: 'nothing saved' }),
+      fact('nowhere', 'Unread.', ['never written on this site']),
+      finish('Too early.', ['Invite a teammate']),
+      finish(),
+    ]);
+
+    await run(model);
+
+    expect(model.requests.map((_, i) => counts(model, i))).toEqual([
+      [0, 0],
+      [1, 0],
+      [2, 0],
+      [3, 0],
+      [4, 0],
+      [5, 0],
+      [5, 1],
+      [5, 2],
+      [5, 3],
+      [5, 4],
+      [5, 4],
+    ]);
   });
 
   test('the minutes are those since the run started', async () => {
@@ -1481,22 +1692,32 @@ describe('every result ends with the status line and the wrap-up line appears at
 
     await run(model);
 
-    expect(lines(model, 1).at(-1)).toBe(status(1, '0.00', 4, notesShown(model, 1)));
+    expect(lines(model, 1).at(-1)).toBe(status(0, 1, '0.00', 4, notesShown(model, 1)));
   });
 
   // Request `i` is the last one under 80% of the limit and request `i + 1` the first one over it.
-  const expectWrapFrom = (model: ReturnType<typeof script>, i: number) => {
-    expect(lines(model, i).at(-1)).toMatch(new RegExp(`^Step ${i} of 80 \\| .* characters$`));
+  const expectWrapFrom = (model: ReturnType<typeof script>, i: number, browsed: number) => {
+    expect(lines(model, i).at(-1)).toMatch(new RegExp(`^Step ${browsed} of 60 \\| saves \\d+ of 50 \\| .* characters$`));
     expect(lastResult(model, i)).not.toContain('Wrap up');
-    expect(lines(model, i + 1).slice(-2)).toEqual([expect.stringMatching(`^Step ${i + 1} of 80 \\| `), WRAP]);
+    expect(lines(model, i + 1).slice(-2)).toEqual([expect.stringMatching(/^Step \d+ of 60 \| saves /), WRAP]);
   };
 
-  test('steps: from step 64', async () => {
-    const model = script([...NOTES, ...times(62, call('more')), finish()]);
+  test('steps: from browsing step 48', async () => {
+    const model = script([...NOTES, ...times(48, call('more')), finish()]);
 
     await run(model);
 
-    expectWrapFrom(model, 63);
+    expectWrapFrom(model, 49, 47);
+    expect(counts(model, 50)).toEqual([48, 2]);
+  });
+
+  test('saves: from save 40', async () => {
+    const model = script([...NOTES, ...times(38, call('forget', { title: 'nothing saved' })), finish()]);
+
+    await run(model);
+
+    expectWrapFrom(model, 39, 0);
+    expect(counts(model, 40)).toEqual([0, 40]);
   });
 
   test('money: from $0.40', async () => {
@@ -1505,7 +1726,7 @@ describe('every result ends with the status line and the wrap-up line appears at
 
     await run(model);
 
-    expectWrapFrom(model, 4);
+    expectWrapFrom(model, 4, 2);
   });
 
   test('time: from 12 minutes', async () => {
@@ -1514,7 +1735,7 @@ describe('every result ends with the status line and the wrap-up line appears at
 
     await run(model);
 
-    expectWrapFrom(model, 3);
+    expectWrapFrom(model, 3, 1);
   });
 
   test('notes: from 9,600 characters', async () => {
@@ -1522,7 +1743,7 @@ describe('every result ends with the status line and the wrap-up line appears at
 
     await run(model);
 
-    expectWrapFrom(model, 1);
+    expectWrapFrom(model, 1, 0);
   });
 });
 
@@ -1547,12 +1768,22 @@ describe('at the last turn a finish missing one main task is accepted when 2 tas
   });
 
   test('at the step limit', async () => {
-    const model = script([...TWO_SAVED(), ...times(77, call('more')), finish('Partly learned.', MAIN)]);
+    const model = script([...TWO_SAVED(), ...times(60, call('more')), finish('Partly learned.', MAIN)]);
 
     const { memory } = await run(model);
 
     expectGap(memory);
-    expect(model.requests).toHaveLength(81);
+    expect(model.requests).toHaveLength(64);
+  });
+
+  test('at the save limit', async () => {
+    const forget = call('forget', { title: 'nothing saved' });
+    const model = script([...TWO_SAVED(), ...times(47, forget), finish('Partly learned.', MAIN)]);
+
+    const { memory } = await run(model);
+
+    expectGap(memory);
+    expect(model.requests).toHaveLength(51);
   });
 
   test('at the time limit', async () => {
@@ -1753,8 +1984,23 @@ describe('a failed run (limit, model error) leaves one line per step', () => {
 
     await expect(run(model)).rejects.toThrow(/step limit/i);
 
-    expect(stepsOf(model.trace)).toEqual(upTo(81));
+    expect(stepsOf(model.trace)).toEqual(upTo(63));
     expect(model.trace.at(-1)!.tool).toBe('more');
+    expect(model.trace.at(-1)!.result).toMatch(/step limit/i);
+  });
+
+  test('the save limit', async () => {
+    const model = script(times(100, call('forget', { title: 'nothing saved' })));
+
+    await expect(run(model)).rejects.toThrow(/saves? limit/i);
+
+    expect(stepsOf(model.trace)).toEqual(upTo(51));
+    for (const line of model.trace) {
+      expect([line.tool, line.args]).toEqual(['forget', JSON.stringify({ title: 'nothing saved' })]);
+      expect(line.costUsd).toBeCloseTo(0.001, 10);
+    }
+    expect(model.trace[49]!.result).toBe('forgotten');
+    expect(model.trace[50]!.result).toMatch(/saves? limit/i);
   });
 
   test('the money limit, with something other than a finish on the last turn', async () => {
@@ -2015,10 +2261,10 @@ describe('a resumed run starts from the memory and reads for the unanswered ques
     const first = fromCode(model.requests[0]!.messages);
     expect(first).toContain('A help desk.');
     for (const t of old.tasks) expect(first).toContain(t.title);
-    expect(lastResult(model, 0)).toContain('Step 0 of 20 | $0.00 of $0.30');
+    expect(lastResult(model, 0)).toContain('Step 0 of 20 | saves 0 of 50 | $0.00 of $0.30');
   });
 
-  test('at 20 steps without a finish it returns the old notes and the new ones', async () => {
+  test('at 20 browsing steps without a finish it returns the old notes and the new ones', async () => {
     const old = learned();
     const model = script([
       open('/pricing'),
@@ -2029,8 +2275,8 @@ describe('a resumed run starts from the memory and reads for the unanswered ques
 
     const result = await resume(model, old);
 
-    // 20 steps, and at most the one extra last turn that asks for a finish.
-    expect([20, 21]).toContain(model.requests.length);
+    // 20 browsing steps and 2 saves, and at most the one extra last turn that asks for a finish.
+    expect([22, 23]).toContain(model.requests.length);
     expect(result.steps).toBe(model.requests.length);
     expect(result.memory.facts.map((f) => f.topic)).toEqual(['what it is', 'pricing']);
     expect(result.memory.tasks.map((t) => t.title)).toEqual([...old.tasks.map((t) => t.title), 'Close a grumble']);
@@ -2278,5 +2524,247 @@ describe('at most 6 tasks are tried and the stage stops at its money limit', () 
     expect(result.stdout).toContain('$0.5869');
     expectLearnedOnly(old.name);
     expect(read(old.name, 'prev.json')).toBe(old.current);
+  });
+});
+
+// --- the extra read may be cut short: what it checked is kept, and replaces nothing it should not ---
+describe('a resumed run cut short by a model error keeps the notes already checked', () => {
+  test.each<[string, Turn[], Judge]>([
+    ['the API fails', [brokeApi], () => OK],
+    [
+      'the judge is unavailable',
+      times(3, fact('unjudged', 'For three.', ['The Quill plan is for three people.'])),
+      (asked, n) => (n === 0 ? OK : down(asked, n)),
+    ],
+  ])('%s: it returns the old notes and the new one instead of throwing', async (_, failing, judge) => {
+    const old = learned();
+    const model = script([open('/pricing'), fact('pricing', 'For three.', [QUILL]), ...failing], 0.001, { judge });
+
+    const result = await resume(model, old);
+
+    const priced = { url: at('/pricing'), quote: QUILL };
+    expect(result.memory.facts).toEqual([...old.facts, { topic: 'pricing', text: 'For three.', evidence: [priced], scope: 'page' }]);
+    expect(result.memory.tasks).toEqual(old.tasks);
+    expect(result.memory.gaps).toEqual(OLD_GAPS);
+    expect(result.costUsd).toBeCloseTo(model.requests.length * 0.001 - (failing[0] === brokeApi ? 0.001 : 0), 10);
+  });
+
+  test('its own time limit, resume.maxMs, stops it: it goes on under it and returns once past it', async () => {
+    const after = clock();
+    const old = learned();
+    const model = script([
+      open('/pricing'),
+      after(4, fact('pricing', 'For three.', [QUILL])),
+      after(2, call('more')),
+      fact('late', 'A help desk.'),
+      finish(),
+    ]);
+
+    const result = await learn(old.name, old.url, {
+      chat: model.fake,
+      browser,
+      model: 'fake/model',
+      trace: () => {},
+      resume: { memory: structuredClone(old), questions: ASKED, maxSteps: 20, maxCost: 0.3, maxMs: 5 * 60_000 },
+    });
+
+    expect(model.requests).toHaveLength(3);
+    expect(result.memory.facts.map((f) => f.topic)).toEqual(['what it is', 'pricing']);
+  });
+});
+
+// learnCommand in this process, so that a test can move its clock; openrouter's requests go to the scripted model.
+function learnHere(name: string, model: ReturnType<typeof script>) {
+  vi.stubEnv('OPENROUTER_API_KEY', 'test-key');
+  vi.stubEnv('LEARN_MODEL', undefined);
+  vi.stubEnv('JUDGE_MODEL', undefined);
+  vi.stubGlobal('fetch', async (_url: string, init: { body: string }) => {
+    const sent = JSON.parse(init.body);
+    try {
+      const reply = await model.fake(sent.model, sent.messages, sent.provider.max_price, sent.tools);
+      return Response.json({ choices: [{ message: reply.message }], usage: { cost: reply.costUsd } });
+    } catch (err) {
+      return Response.json({ error: { message: (err as Error).message } }, { status: 402 });
+    }
+  });
+  return learnCommand(name, at('/'));
+}
+
+describe('after learning, an extra read that is cut short loses nothing and leaves room for the re-check', () => {
+  afterEach(() => void vi.unstubAllGlobals());
+
+  const PRICED = 'The Quill plan is for three people.';
+  // The phone app is never known; the Quill question is once the price is saved.
+  const check = () =>
+    selfCheckBy((question, system) => {
+      const known = question === QUILL_FOR ? system.includes(PRICED) : question !== PHONE_APP;
+      return known ? 'Yes.' : "I haven't learned that yet.";
+    });
+  const addsPrice = () => [open('/pricing'), fact('pricing', PRICED, [QUILL])];
+  const topics = (name: string) => loadMemory(name).facts.map((f) => f.topic);
+
+  test('a model error in the extra read keeps the notes already checked, and they are re-checked', async () => {
+    const name = newName();
+    const model = script([...GOOD(), ...addsPrice(), brokeApi], 0.001, { stage: { tries: [gaveUp], check: check() } });
+
+    await learnHere(name, model);
+
+    expect(topics(name)).toEqual(['what it is', 'pricing']);
+    expect(loadMemory(name).gaps).toEqual([PHONE_APP]);
+  });
+
+  test("the run's time limit in the extra read keeps the notes already checked and says the re-check did not run", async () => {
+    const after = clock();
+    const name = newName();
+    // 5 minutes go on the try, so the run's 15 minutes end before the extra read's own would.
+    const model = script([...GOOD(), ...addsPrice(), after(11, call('more')), call('more'), finish()], 0.001, {
+      stage: { tries: [after(5, gaveUp)], check: check() },
+    });
+
+    await learnHere(name, model);
+
+    expect(topics(name)).toEqual(['what it is', 'pricing']);
+    expect(loadMemory(name).gaps).toContainEqual(expect.stringMatching(/^self-check not run: .*time limit/));
+  });
+
+  test('a partial result with under half the old tasks goes to .partial.json and the memory file is unchanged', async () => {
+    const old = seed(FOUR);
+    const [kept, dropped] = FOUR as [string, string];
+    let before = ''; // the memory file as the extra read finds it
+    const forgets: Turn = (messages) => {
+      before = read(old.name);
+      return call('forget', { title: dropped })(messages);
+    };
+    // 2 of the old 4 tasks is enough to replace them; the extra read then leaves 1.
+    const model = script([...learnTasks([kept, dropped]), forgets, brokeApi], 0.001, {
+      stage: { tries: times(2, gaveUp), check: check() },
+    });
+
+    await learnHere(old.name, model).catch(() => {}); // it may say so by throwing, as for a learned memory
+
+    expect(existsSync(memoryFile(old.name, 'partial.json'))).toBe(true);
+    expect(JSON.parse(read(old.name, 'partial.json')).tasks.map((t: { title: string }) => t.title)).toEqual([kept]);
+    expect(read(old.name)).toBe(before);
+  });
+
+  test('the extra read stops at 70% of the money, and the re-check still runs', async () => {
+    const name = newName();
+    // $0.10 a learner turn, the try and self-check free: the 4th turn of the extra read passes $0.35 of $0.50.
+    const model = script([...GOOD(), ...times(10, call('more'))], 0.1, {
+      stage: { tries: [gaveUp], tryCost: 0, check: check(), checkCost: 0 },
+    });
+
+    await learnHere(name, model);
+
+    expect(model.requests).toHaveLength(GOOD().length + 4);
+    expect(loadMemory(name).gaps).toEqual([QUILL_FOR, PHONE_APP]);
+  });
+
+  test('the extra read stops at 70% of the time: it goes on at 10 of 15 minutes and stops at 11', async () => {
+    const after = clock();
+    const name = newName();
+    const model = script(
+      [
+        ...GOOD(),
+        open('/pricing'),
+        after(10, fact('pricing', PRICED, [QUILL])),
+        after(1, call('more')),
+        fact('late', 'A help desk.'),
+        finish(),
+      ],
+      0.001,
+      { stage: { tries: [gaveUp], check: check() } },
+    );
+
+    await learnHere(name, model);
+
+    expect(model.requests).toHaveLength(GOOD().length + 3);
+    expect(topics(name)).toEqual(['what it is', 'pricing']);
+    expect(loadMemory(name).gaps).toEqual([PHONE_APP]);
+  });
+
+  test("a re-check that fails puts 'self-check not run: <reason>' in the saved gaps", async () => {
+    const name = newName();
+    let phoneAsked = 0;
+    const answers = check();
+    const model = script([...GOOD(), ...addsPrice(), finish()], 0.001, {
+      stage: {
+        tries: [gaveUp],
+        check: (kind, sent) => {
+          // The second time the phone app is asked about is the re-check.
+          if (kind === 'answer' && sent.messages.at(-1)!.content === PHONE_APP && ++phoneAsked === 2) {
+            throw new Error('Insufficient credits');
+          }
+          return answers(kind, sent);
+        },
+      },
+    });
+
+    await learnHere(name, model);
+
+    expect(topics(name)).toEqual(['what it is', 'pricing']);
+    expect(loadMemory(name).gaps).toContainEqual(expect.stringMatching(/^self-check not run: .*Insufficient credits/));
+  });
+});
+
+describe('the learner and the judge are never from one vendor', () => {
+  const LUNA = 'openai/gpt-6-luna';
+  const HAIKU = 'anthropic/claude-haiku-5.5';
+  // One try that works, so the try stage asks the judge too, then a self-check with every question answered.
+  const stage = (): Stage => ({
+    tries: [open('/new'), typeInto('textbox "Grumble text"', 'The shelf wobbles'), triedIt],
+    check: selfCheckBy(),
+  });
+  type Bodies = Awaited<ReturnType<typeof cli>>['bodies'];
+  const startingWith = (bodies: Bodies, start: string) =>
+    bodies.filter((b) => String(b.messages[0]!.content).startsWith(start));
+
+  test('learn() with a learner from the judge vendor asks openai/gpt-6-luna and saves it as the judge', async () => {
+    vi.stubEnv('JUDGE_MODEL', undefined);
+    const model = script([...NOTES, finish()]);
+
+    const { memory } = await learn(`${PREFIX}-${++count}`, at('/'), {
+      chat: model.fake,
+      browser,
+      model: HAIKU,
+      trace: () => {},
+    });
+
+    expect(model.judged.map((r) => r.model)).toEqual([LUNA, LUNA]);
+    expect(memory.judge).toBe(LUNA);
+  });
+
+  test('learn, the try and the self-check all judge with openai/gpt-6-luna at low reasoning', async () => {
+    const name = newName();
+
+    const result = await cli([name, at('/')], GOOD(), { LEARN_MODEL: HAIKU }, { stage: stage() });
+
+    expect(result.code).toBe(0);
+    const judging = startingWith(result.bodies, 'You check'); // notes and gradings
+    expect(judging).toHaveLength(15); // 2 notes, the tried task, 12 gradings
+    for (const b of judging) expect([b.model, b.reasoning]).toEqual([LUNA, { effort: 'low' }]);
+    expect(loadMemory(name).judge).toBe(LUNA);
+    expect(loadMemory(name).tasks[0]!.status).toBe('tried');
+    // The learner is not asked for low reasoning.
+    for (const b of result.bodies.filter((b) => b.tools)) expect(b).not.toHaveProperty('reasoning');
+  });
+
+  test('openai/gpt-6-luna as learner sends low reasoning when learning, trying and asking questions', async () => {
+    const name = newName();
+
+    const result = await cli([name, at('/')], GOOD(), { LEARN_MODEL: LUNA }, { stage: stage() });
+
+    expect(result.code).toBe(0);
+    const learner = [
+      ...result.bodies.filter((b) => b.tools),
+      ...startingWith(result.bodies, 'You are thinking of buying'),
+    ];
+    expect(learner).toHaveLength(7); // 3 learning turns, 3 try turns, the questions
+    for (const b of learner) expect([b.model, b.reasoning]).toEqual([LUNA, { effort: 'low' }]);
+    // Its notes are judged by the other vendor, which is asked for no reasoning setting.
+    const notes = startingWith(result.bodies, 'You check a note');
+    expect(notes.map((b) => b.model)).toEqual([HAIKU, HAIKU, HAIKU]);
+    for (const b of notes) expect(b).not.toHaveProperty('reasoning');
+    expect(loadMemory(name).judge).toBe(HAIKU);
   });
 });

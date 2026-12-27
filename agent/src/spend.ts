@@ -38,6 +38,19 @@ export function spentUsd(): number {
 
 export const spendLeft = (): number => cap() - spentUsd();
 
+// What requests still waiting for a reply may cost. In this process only: another one does not see it.
+let inFlight = 0;
+
+// Holds a request's possible cost until the returned function is called; refuses one that could pass the cap.
+export function reserve(usd: number): () => void {
+  const left = spendLeft() - inFlight;
+  if (!(usd <= left)) {
+    throw new Error(`not sent: it could cost $${usd.toFixed(3)} and $${left.toFixed(3)} is free under the $${cap().toFixed(2)} spend cap`);
+  }
+  inFlight += usd;
+  return () => void (inFlight -= usd);
+}
+
 // A script's money limit: its own, or what is left when that is less.
 export function moneyLimit(own: number): number {
   const left = spendLeft();

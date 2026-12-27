@@ -35,6 +35,10 @@ const PAGES: Record<string, string> = {
   '/draft': `<h1>Draft</h1><form method="post" action="/save"
     onsubmit="document.querySelector('h1').textContent = 'Saving'"><button>Check draft</button></form>`,
   '/help': `<h1>Filing a grumble</h1><p>Open the Gronk shelf, then press Blorp.</p>`,
+  '/autosave': `<h1>Shelf desk</h1><p id="out">Shelves are hidden.</p>
+    <button onclick="fetch('/shelves', {method: 'POST', body: 'x'}).catch(() => {}); document.getElementById('out').textContent = 'Shelves are shown.'">Show shelves</button>
+    <input aria-label="Shelf name" oninput="fetch('/shelf-name', {method: 'PUT', body: this.value}).catch(() => {})">`,
+  '/counted': `<h1>Counted desk</h1><script>fetch('/count', {method: 'POST', body: 'x'}).catch(() => {})</script>`,
 };
 
 const server = createServer((req, res) => {
@@ -403,6 +407,38 @@ describe("a step reusing an action, naming a failed action, or with a quote not 
 
     expect(task).toEqual(readTask());
     expect(model.requests).toHaveLength(6);
+  });
+});
+
+describe("an action during which a write was blocked leaves the task 'read', although the screen changed", () => {
+  // The same result with these action numbers for the three steps.
+  const naming = (actions: number[]) => (r: Result) => ({
+    ...r,
+    steps: r.steps.map((step, i) => ({ ...step, action: actions[i]! })),
+  });
+
+  // The blocked action comes first, then WALK. `at` is its number; the other two steps name clean actions of WALK.
+  test.each<[string, Turn[], number, string, string, number[]]>([
+    ['a click', [open('/autosave'), click('button "Show shelves"')], 2, 'POST', '/shelves', [2, 5, 4]],
+    ['typing', [open('/autosave'), type('textbox "Shelf name"', 'Gronk')], 2, 'PUT', '/shelf-name', [4, 2, 6]],
+    ['an open', [open('/counted')], 1, 'POST', '/count', [1, 4, 3]],
+  ])('%s', async (_, first, number, method, path, actions) => {
+    const model = script([...first, ...WALK(), done(naming(actions))]);
+
+    const { task } = await run(model);
+
+    expect(lastResult(model, number)).toContain(`failed: a write was blocked: ${method} ${at(path)}`);
+    expect(writes()).toEqual([]);
+    expect(task).toEqual(readTask());
+  });
+
+  test('a write on load does not spoil the later actions, which write nothing', async () => {
+    const model = script([open('/counted'), ...WALK(), done(naming([3, 4, 5]))]);
+
+    const { task } = await run(model);
+
+    expect(lastResult(model, 1)).toContain(`failed: a write was blocked: POST ${at('/count')}`);
+    expect(task).toEqual(triedTask());
   });
 });
 

@@ -22,6 +22,9 @@ const pageText = (snapshot: string) =>
       .join(' '),
   );
 
+// A #fragment points inside a page, so it does not make another page.
+const page = (url: string) => url.split('#')[0]!;
+
 // Checks notes against the pages read: their quotes first, then the judge. deps.chat counts the caller's cost.
 export function createEvidence(deps: { chat: typeof chat; model: string }) {
   // Every page text shown to the model, one line per view, in the order the pages were last read.
@@ -29,7 +32,8 @@ export function createEvidence(deps: { chat: typeof chat; model: string }) {
   let judgeErrors = 0; // in a row
   let judged: { verdict: string; reason: string } | undefined; // the last check's ruling
 
-  const read = (url: string, title: string, snapshot: string) => {
+  const read = (address: string, title: string, snapshot: string) => {
+    const url = page(address);
     const before = seen.get(url);
     const now = pageText(snapshot);
     seen.delete(url);
@@ -44,15 +48,20 @@ export function createEvidence(deps: { chat: typeof chat; model: string }) {
       return `refused: give 1 to ${max} quotes, each of 2 or more words and 10 to 300 characters`;
     }
     const found: { url: string; quote: string; context: string }[] = [];
-    for (const quote of quoted) {
+    for (const [i, quote] of quoted.entries()) {
       const want = straight(quote).toLowerCase();
-      // The current page first, then the latest one that had it.
-      const url = [here, ...[...seen.keys()].reverse()].find((u) => seen.get(u)?.text.toLowerCase().includes(want));
-      if (url === undefined) return `refused: "${quote}" is not on any page you read`;
-      const { title, text } = seen.get(url)!;
-      const at = text.toLowerCase().indexOf(want);
-      const context = `${title}\n${text.slice(Math.max(0, at - 200), at + want.length + 200)}`;
-      found.push({ url, quote, context });
+      // Every page that had it: the current page first, then the latest read.
+      const urls = [...new Set([page(here), ...[...seen.keys()].reverse()])].filter((u) =>
+        seen.get(u)?.text.toLowerCase().includes(want),
+      );
+      if (!urls.length) return `refused: "${quote}" is not on any page you read`;
+      // The memory holds 12 pieces of evidence, and each quote still to come needs one.
+      for (const url of urls.slice(0, 12 - found.length - (quoted.length - i - 1))) {
+        const { title, text } = seen.get(url)!;
+        const at = text.toLowerCase().indexOf(want);
+        const context = `${title}\n${text.slice(Math.max(0, at - 200), at + want.length + 200)}`;
+        found.push({ url, quote, context });
+      }
     }
     return found;
   };

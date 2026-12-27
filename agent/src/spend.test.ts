@@ -1,9 +1,21 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  cpSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { type Memory, saveMemory } from './memory.ts';
 import { CALL_MODEL } from './models.ts';
@@ -141,12 +153,18 @@ const FAKE_LEARN = `
     throw new Error((await res.json()).error.message);
   }
 `;
+// learn-check.ts deletes the run files in memory/ next to it, so it runs from a throwaway copy of agent/.
+const APP = pathToFileURL(`${realpathSync(mkdtempSync(join(tmpdir(), 'zz-spend-app-')))}/`);
+cpSync(new URL('src/', AGENT), new URL('src/', APP), { recursive: true });
+cpSync(new URL('package.json', AGENT), new URL('package.json', APP));
+symlinkSync(fileURLToPath(new URL('node_modules', AGENT)), fileURLToPath(new URL('node_modules', APP)));
+afterAll(() => rmSync(APP, { recursive: true, force: true }));
 const preload = (fakeLearn: boolean) =>
   `data:text/javascript,${encodeURIComponent(`
     import { registerHooks } from 'node:module';
     if (${fakeLearn}) registerHooks({
       load(url, context, nextLoad) {
-        if (url !== ${JSON.stringify(new URL('src/learn.ts', AGENT).href)}) return nextLoad(url, context);
+        if (url !== ${JSON.stringify(new URL('src/learn.ts', APP).href)}) return nextLoad(url, context);
         return { format: 'module', source: ${JSON.stringify(FAKE_LEARN)}, shortCircuit: true };
       },
     });
@@ -215,7 +233,7 @@ async function run(script: string, args: (site: string) => string[], reply: Repl
   const child = spawn(
     process.execPath,
     ['--import', preload(script === 'learn-check.ts'), `src/${script}`, ...args(`${origin}/`)],
-    { cwd: AGENT, env: { ...inherited, OPENROUTER_API_KEY: 'test-key', FAKE_SERVER: origin }, timeout: 45_000 },
+    { cwd: script === 'learn-check.ts' ? APP : AGENT, env: { ...inherited, OPENROUTER_API_KEY: 'test-key', FAKE_SERVER: origin }, timeout: 45_000 },
   );
   let output = '';
   child.stdout.on('data', (chunk) => (output += chunk));

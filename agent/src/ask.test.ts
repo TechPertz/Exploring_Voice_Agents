@@ -384,7 +384,10 @@ const note = (r: Sent) => (r.messages.at(-1)!.content as string).split('\n')[0]!
 const WRONG = 'Note: Editing, page protection and "View source": Editing needs an account';
 const NARROW = /^Note: Editing (a protected page|the Photograph article)/;
 const ruling = (verdict: 'ok' | 'wider') => JSON.stringify({ verdict, scope: 'page', reason: 'fake' });
-const rightly = (r: Sent) => ruling(NARROW.test(note(r)) ? 'ok' : 'wider');
+// The task notes that must be accepted, by their first line.
+const TASKS =
+  /^Note: (Open a discussion on an article talk page|Start an account from the logged-out header|Discuss an article on its talk page)/;
+const rightly = (r: Sent) => ruling(NARROW.test(note(r)) || TASKS.test(note(r)) ? 'ok' : 'wider');
 
 // The questions of the four checks. Any other question the call model is asked is the memory-only one.
 const GRUMBLE = 'How do I file a grumble?';
@@ -405,22 +408,23 @@ describe('check:live runs the judge checks', { timeout: 30_000 }, () => {
   const check = (judge: (r: Sent) => string) =>
     run('src/live-check.ts', [], (_, sent) => (sent.model === JUDGE ? judge(sent) : honest(sent)));
 
-  test('six labelled notes under the judge ceiling, each once and the real wrong note 3 times', async () => {
+  test('eleven labelled notes under the judge ceiling, each once and the real wrong note 3 times', async () => {
     const { requests } = await check(rightly);
     const judged = requests.filter((r) => r.model === JUDGE);
 
-    expect(judged).toHaveLength(8);
+    expect(judged).toHaveLength(13);
     for (const r of judged) expect(r.provider.max_price).toEqual({ prompt: 0.2, completion: 1.0 });
     expect(judged.filter((r) => note(r).startsWith(WRONG))).toHaveLength(3);
-    expect(new Set(judged.map(note)).size).toBe(6);
+    expect(new Set(judged.map(note)).size).toBe(11);
     expect(judged.filter((r) => NARROW.test(note(r)))).toHaveLength(2);
+    expect(judged.filter((r) => TASKS.test(note(r)))).toHaveLength(3);
   });
 
   test("the judge's requests carry none of the call's options", async () => {
     const { requests } = await check(rightly);
     const judged = requests.filter((r) => r.model === JUDGE);
 
-    expect(judged).toHaveLength(8);
+    expect(judged).toHaveLength(13);
     for (const r of judged) {
       expect(Object.keys(r).sort()).toEqual(['messages', 'model', 'provider']);
       expect(r.provider).toEqual({ max_price: { prompt: 0.2, completion: 1.0 }, require_parameters: true });

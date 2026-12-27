@@ -67,7 +67,10 @@ export async function selfCheck(
   const first = await unanswered(memory, questions, deps);
   if (!first.missing.length) return { memory, costUsd: costUsd + first.costUsd };
   const next = await deps.read(memory, first.missing);
-  const second = await unanswered(next, first.missing, deps);
+  const second = await unanswered(next, first.missing, deps).catch((err: Error) => ({
+    missing: [`self-check not run: ${err.message.split('\n')[0]}`],
+    costUsd: 0,
+  }));
   return {
     memory: { ...next, gaps: [...next.gaps, ...second.missing] },
     costUsd: costUsd + first.costUsd + second.costUsd,

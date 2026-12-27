@@ -73,6 +73,17 @@ const PAGES: Record<string, () => string> = {
     <a href="${at('/pricing', 'help.zorbdesk.localhost')}">Pricing</a>`,
   '/secret': () => `<h1>${OFFSITE}</h1><button>${OFFSITE} button</button>`,
   '/pricing': () => `<h1>The Quill plan is for three people.</h1>`,
+  // Writes by script while the screen changes: an autosave.
+  '/autosave': () => `
+    <h1>Shelf desk</h1>
+    <p id="out">Shelves are hidden.</p>
+    <button onclick="fetch('/shelves', {method: 'POST', body: 'x'}).catch(() => {}); document.getElementById('out').textContent = 'Shelves are shown.'">Show shelves</button>
+    <input aria-label="Shelf name" oninput="fetch('/shelf-name', {method: 'PUT', body: this.value}).catch(() => {})">
+    <a href="/pricing">Pricing</a>`,
+  // Writes by script as it loads: analytics.
+  '/counted': () => `
+    <h1>Counted desk</h1>
+    <script>fetch('/count', {method: 'POST', body: 'x'}).catch(() => {})</script>`,
   '/actions': () => `
     <h1>Account</h1>
     ${FINAL_ACTIONS.map((name, i) => `<p><a href="/final?n=${i}">${name}</a></p>`).join('')}
@@ -622,6 +633,39 @@ describe('blocked() lists the writes that were stopped on the network', () => {
     await settle();
 
     expect(browser.blocked()).toEqual([]);
+  });
+});
+
+describe('an action during which a write is blocked fails, although the screen changed', () => {
+  test('a click that writes by script; the next click, which writes nothing, does not fail', async () => {
+    await browser.open(at('/autosave'));
+
+    const shown = await browser.click(await ref('button "Show shelves"'));
+
+    expect(shown).toContain('Shelves are shown.');
+    expect(browser.stopped()).toBe(`POST ${at('/shelves')}`);
+    expect(writes()).toEqual([]);
+
+    await browser.click(await ref('link "Pricing"'));
+    expect(browser.stopped()).toBeUndefined();
+  });
+
+  test('typing that writes by script', async () => {
+    await browser.open(at('/autosave'));
+
+    const shown = await browser.type(await ref('textbox "Shelf name"'), 'Gronk');
+
+    expect(shown).toContain('Gronk');
+    expect(browser.stopped()).toBe(`PUT ${at('/shelf-name')}`);
+    expect(writes()).toEqual([]);
+  });
+
+  test('opening a page that writes by script as it loads', async () => {
+    const shown = await browser.open(at('/counted'));
+
+    expect(shown).toContain('Counted desk');
+    expect(browser.stopped()).toBe(`POST ${at('/count')}`);
+    expect(writes()).toEqual([]);
   });
 });
 
