@@ -7,8 +7,9 @@ Work in this order:
 1. What do the quotes show, and where does it hold? Use the text around each quote: it may limit it to one page, plan, kind of page, logged-in view, example or error.
 2. What does the note claim, and where does it say it holds?
 3. Compare the two.
+A task is a procedure: a title and numbered steps. Check each step against the quotes. One typical page that shows it supports the procedure "on pages of that kind", so the steps need no second page: scope "kind of page", verdict "ok".
 Reply with JSON only: {"verdict": "ok" | "wider" | "unsupported", "scope": "page" | "kind of page" | "product", "reason": "<one or two sentences>"}
-verdict: "ok" if the quotes support all the note says; "wider" if the note claims more, or for more places, than they show; "unsupported" if they do not show it.
+verdict: "ok" if the quotes support all the note says; "wider" only when the note adds a step, a condition or a rule (needs, requires, only, always, never, cannot) that the quotes and the text around them do not show, or turns one special page (protected, error, example, logged-in view) into a general rule; "unsupported" if they do not show it.
 scope: where the note claims to hold.`;
 
 const Reply = z.object({
@@ -37,6 +38,8 @@ export const judgeModel = () => process.env.JUDGE_MODEL || 'anthropic/claude-hai
 
 // A judge from the call model's vendor would be grading its own answers, so another vendor's model grades those.
 const vendor = (model: string) => model.split('/')[0];
+// The judge for a learner's notes: never a model of the learner's own vendor.
+export const judgeFor = (learner: string) => (vendor(judgeModel()) === vendor(learner) ? 'openai/gpt-6-luna' : judgeModel());
 export const grader = (model = judgeModel()) => (vendor(model) === vendor(CALL_MODEL) ? 'openai/gpt-6-luna' : model);
 
 export async function judge(

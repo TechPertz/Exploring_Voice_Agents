@@ -1,9 +1,14 @@
+import { EventEmitter } from 'node:events';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { type ServerResponse, createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { DEFAULT_API_CONNECT_OPTIONS, initializeLogger, llm } from '@livekit/agents';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DEFAULT_API_CONNECT_OPTIONS, Tagger, initializeLogger, llm, metrics, voice } from '@livekit/agents';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 import { callChain, callLlm, callOptions } from './call-llm.ts';
 import { CALL_MAX_PRICE, CALL_MODEL, FALLBACK_MODEL } from './models.ts';
+import { observeCall } from './telemetry.ts';
 
 initializeLogger({ pretty: false, level: 'silent' });
 
@@ -261,4 +266,49 @@ describe('callChain never leaves the call silent on a stalled model', () => {
     expect(texts).toEqual(PIECES);
     expect(stalls()).toEqual([]);
   }, 15_000);
+});
+
+describe("a call's tokens are counted once in the spend ledger", () => {
+  const ledger = join(tmpdir(), `zz-spend-chain-${process.pid}.jsonl`);
+  beforeEach(() => vi.stubEnv('SPEND_LEDGER', ledger));
+  afterEach(() => rmSync(ledger, { force: true }));
+
+  test('one request through callChain reports its tokens once', async () => {
+    // OpenRouter's last chunk: no choices, and the request's usage.
+    const usage = { prompt_tokens: 1000, completion_tokens: 200, total_tokens: 1200 };
+    scripts[CALL_MODEL] = (res) => {
+      for (const content of PIECES) res.write(chunk({ content }));
+      res.write(chunk({}, 'stop'));
+      res.write(`data: ${JSON.stringify({ id: 'gen-1', object: 'chat.completion.chunk', model: 'fake/model', choices: [], usage })}\n\n`);
+      res.end('data: [DONE]\n\n');
+    };
+    const session = new EventEmitter();
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    observeCall(session as unknown as voice.AgentSession, logger, new Tagger());
+
+    const chain = callChain([CALL_MODEL, FALLBACK_MODEL], 'demo-f7ac02bd');
+    // What AgentSession does with its LLM's metrics: collects them and announces the running totals per model.
+    const collector = new metrics.ModelUsageCollector();
+    let reported = 0;
+    chain.on('metrics_collected', (ev) => {
+      reported++;
+      collector.collect(ev);
+      session.emit(voice.AgentSessionEventTypes.MetricsCollected, { metrics: ev });
+      session.emit(voice.AgentSessionEventTypes.SessionUsageUpdated, { usage: { modelUsage: collector.flatten() } });
+    });
+    const chatCtx = new llm.ChatContext();
+    chatCtx.addMessage({ role: 'user', content: 'What is Zorbdesk?' });
+    const texts: string[] = [];
+    for await (const { delta } of chain.chat({ chatCtx, connOptions: DEFAULT_API_CONNECT_OPTIONS })) {
+      if (delta?.content) texts.push(delta.content);
+    }
+    await vi.waitFor(() => expect(reported).toBeGreaterThan(0));
+    session.emit(voice.AgentSessionEventTypes.Close, { reason: 'participant_disconnected', error: null });
+
+    expect(texts).toEqual(PIECES);
+    expect(received.map(({ body }) => body.model)).toEqual([CALL_MODEL]);
+    const lines = existsSync(ledger) ? readFileSync(ledger, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    const costUsd = (1000 * CALL_MAX_PRICE.prompt + 200 * CALL_MAX_PRICE.completion) / 1e6;
+    expect(lines).toEqual([{ at: expect.any(String), script: 'main.ts', model: CALL_MODEL, costUsd: expect.closeTo(costUsd, 10) }]);
+  });
 });

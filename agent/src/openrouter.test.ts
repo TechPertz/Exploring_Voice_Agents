@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
@@ -411,5 +411,127 @@ describe("the call's extra body goes into the request, and only when it is given
       messages: ASK,
       provider: { max_price: PRICE, require_parameters: true },
     });
+  });
+});
+
+// Without a limit of its own a reply could run past what was reserved for it.
+describe('a request with no max_tokens of its own sends 8000', () => {
+  test.each<[string, object | undefined]>([
+    ['with no extra body', undefined],
+    ['with an extra body that sets other fields only', { reasoning: { effort: 'none' } }],
+  ])('%s, on the retry too', async (_, extra) => {
+    reply(
+      () => fail(429, 'Rate limit exceeded'),
+      () => ok(),
+    );
+
+    await chat('fake/model', ASK, PRICE, undefined, extra);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect((await sent(0)).body.max_tokens).toBe(8000);
+    expect((await sent(1)).body.max_tokens).toBe(8000);
+  });
+
+  test('its own max_tokens still wins, and the next request without one is back to 8000', async () => {
+    reply(
+      () => ok(),
+      () => ok(),
+    );
+
+    await chat('fake/model', ASK, PRICE, undefined, { max_tokens: 300 });
+    await chat('fake/judge', ASK, PRICE);
+
+    expect((await sent(0)).body.max_tokens).toBe(300);
+    expect((await sent(1)).body.max_tokens).toBe(8000);
+  });
+});
+
+// AC19. The requests are about the size of a learning step late in a run: some 20,000 prompt tokens.
+describe('SPEND_CAP_USD holds when paid requests run in parallel', () => {
+  const DOLLAR = { prompt: 1, completion: 1 }; // per million tokens
+  const LONG: Message[] = [{ role: 'user', content: 'Zorbdesk keeps grumbles on the Gronk shelf. '.repeat(1800) }];
+  // 20,000 prompt and 1,000 completion tokens at those prices: $0.021.
+  const BILL = { prompt_tokens: 20_000, completion_tokens: 1000, total_tokens: 21_000, cost: 0.021 };
+
+  beforeEach(() => vi.stubEnv('SPEND_CAP_USD', undefined)); // the default, $3
+
+  const ledgerPath = () => join(dir, 'spend.jsonl');
+  const spend = (costUsd: number) =>
+    writeFileSync(ledgerPath(), `${JSON.stringify({ at: '2026-12-26T09:00:00.000Z', script: 'learn.ts', model: 'fake/model', costUsd })}\n`);
+  const total = () =>
+    readFileSync(ledgerPath(), 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .reduce((sum, l) => sum + (JSON.parse(l).costUsd as number), 0);
+
+  test('parallel requests against a nearly spent ledger never take the total past the cap', async () => {
+    spend(2.85); // 12 requests at $0.021 would end at $3.10
+    // No reply arrives until every request has been started, so all that are sent are in flight together.
+    const held: (() => void)[] = [];
+    fetchMock.mockImplementation(() => new Promise((resolve) => held.push(() => resolve(ok('A help desk.', BILL)))));
+
+    const started = Array.from({ length: 12 }, (_, i) => chat(i % 2 ? 'fake/judge' : 'fake/model', LONG, DOLLAR));
+    const settled = Promise.allSettled(started);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    held.forEach((release) => release());
+    const results = await settled;
+
+    expect(total()).toBeLessThanOrEqual(3);
+    const sentCount = fetchMock.mock.calls.length;
+    expect(sentCount).toBeGreaterThanOrEqual(1);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(sentCount);
+    const refused = results.flatMap((r) => (r.status === 'rejected' ? [(r.reason as Error).message] : []));
+    expect(refused).toHaveLength(12 - sentCount);
+    for (const message of refused) expect(message).toMatch(/cap/i);
+  });
+
+  test('a request that could pass the cap on its own is not sent', async () => {
+    spend(2.999); // $0.001 left, and the prompt alone can cost $0.02
+    reply(() => ok('A help desk.', BILL));
+
+    await expect(chat('fake/model', LONG, DOLLAR)).rejects.toThrow(/cap/i);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(total()).toBeCloseTo(2.999, 10);
+  });
+
+  test('a retry is a new request: not sent once the billed first reply has used up the room', async () => {
+    spend(2.85);
+    const empty = completion({ content: '' }, { ...BILL, completion_tokens: 120_000, total_tokens: 140_000, cost: 0.14 });
+    reply(
+      () => json(empty),
+      () => ok('Second try.', BILL),
+    );
+
+    await expect(chat('fake/model', LONG, DOLLAR)).rejects.toThrow(/cap/i);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(total()).toBeCloseTo(2.99, 10);
+  });
+
+  test('a request that fits is still sent', async () => {
+    spend(2.85);
+    reply(() => ok('A help desk.', BILL));
+
+    const { message, costUsd } = await chat('fake/model', LONG, DOLLAR);
+
+    expect(message.content).toBe('A help desk.');
+    expect(costUsd).toBe(0.021);
+    expect(total()).toBeCloseTo(2.871, 10);
+  });
+
+  // What a finished request held back is free again, however it ended.
+  test.each<[string, () => Promise<Response>]>([
+    ['answered', async () => ok('Done.', { ...BILL, cost: 0 })],
+    ['refused by the server', async () => fail(400, 'Invalid request parameters')],
+    ['never connected', async () => Promise.reject(new TypeError('fetch failed'))],
+  ])('a request that fits is still sent after ten that were %s', async (_, earlier) => {
+    spend(2.85);
+    for (let i = 0; i < 10; i++) fetchMock.mockImplementationOnce(earlier);
+    fetchMock.mockImplementationOnce(async () => ok('Still room.', BILL));
+    for (let i = 0; i < 10; i++) await chat('fake/model', LONG, DOLLAR).catch(() => {});
+
+    const { message } = await chat('fake/model', LONG, DOLLAR);
+
+    expect(message.content).toBe('Still room.');
+    expect(fetchMock).toHaveBeenCalledTimes(11);
   });
 });

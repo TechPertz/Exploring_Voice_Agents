@@ -273,6 +273,32 @@ describe('selfCheck asks buyer questions, reads once for the unanswered ones and
     expect(result.memory).toEqual({ ...BEFORE, gaps: [OLD_GAP, COST, APP] });
   });
 
+  test("a re-check that fails keeps the read's notes and puts 'self-check not run: <reason>' in gaps", async () => {
+    const { selfCheck } = await load();
+    const f = models([APP]);
+    let reread = false;
+    // Every request after the extra read fails.
+    const failing: typeof chat = async (...args) => {
+      if (reread) throw new Error('the $0.50 money limit is reached');
+      return f.chat(...args);
+    };
+
+    const result = await selfCheck(structuredClone(BEFORE), {
+      chat: failing,
+      model: 'fake/learner',
+      judge: 'fake/judge',
+      read: async (m) => {
+        reread = true;
+        return priced(m);
+      },
+    });
+
+    expect(result.memory.facts).toEqual(priced(BEFORE).facts);
+    expect(result.memory.gaps).toContain(OLD_GAP);
+    expect(result.memory.gaps).toContain('self-check not run: the $0.50 money limit is reached');
+    expect(result.costUsd).toBeCloseTo(QUESTIONS_COST + 12 * (ANSWER_COST + GRADE_COST), 10);
+  });
+
   test('with every question answered there is no second read and no new gap', async () => {
     const known = priced(BEFORE);
 

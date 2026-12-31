@@ -1,8 +1,8 @@
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import { answered, judge } from './judge.ts';
-import type { Message, chat } from './openrouter.ts';
+import { answered, judge, judgeFor } from './judge.ts';
+import { type Message, chat } from './openrouter.ts';
 
 // What these tests spend is made up: it goes to a throwaway ledger, never the real one, and never runs out.
 process.env.SPEND_LEDGER = join(tmpdir(), `zz-spend-judge-${process.pid}.jsonl`);
@@ -135,6 +135,44 @@ describe('the url, quote and context of each piece of evidence are in the reques
   });
 });
 
+describe('the request states the procedure rule and the wider conditions', () => {
+  // The standing instructions only: page text in the user message cannot set the rules.
+  const rules = async () => {
+    const { calls, deps } = fake(JSON.stringify(VERDICT));
+    await judge(NOTE, EVIDENCE, deps);
+    return textOf(calls[0]!.messages.filter((m) => m.role === 'system')).replace(/\s+/g, ' ');
+  };
+
+  test("one typical page supports a task as a procedure on pages of that kind, as 'ok'", async () => {
+    const text = await rules();
+
+    expect(text).toMatch(/procedure/i);
+    expect(text).toMatch(/one typical page/i);
+    expect(text).toMatch(/on pages of that kind/i);
+    const at = text.search(/on pages of that kind/i);
+    const near = text.slice(Math.max(0, at - 250), at + 250);
+    expect(near).toMatch(/\bkind of page\b/);
+    expect(near).toMatch(/\bok\b/);
+  });
+
+  test("'wider' is only for an added step, condition or rule, or a special page made into a general rule", async () => {
+    const text = await rules();
+
+    expect(text).toMatch(/wider\W+only (when|if)\b/i);
+    for (const word of ['step', 'condition', 'rule', 'needs', 'requires', 'only', 'always', 'never', 'cannot']) {
+      expect(text).toMatch(new RegExp(`\\b${word}\\b`, 'i'));
+    }
+    for (const special of ['protected', 'error', 'example', 'logged-in']) {
+      expect(text).toMatch(new RegExp(`\\b${special}\\b`, 'i'));
+    }
+    expect(text).toMatch(/general rule/i);
+  });
+
+  test("a task's steps are each checked against the quotes", async () => {
+    expect(await rules()).toMatch(/\b(each|every) step\b|\bsteps\b[^.]*\beach\b/i);
+  });
+});
+
 describe('answered() rules whether a reply answers a buyer question', () => {
   const QUESTION = 'Can I reply to a ticket by phone?';
   const REPLY = 'You can reply to a ticket by email from your own inbox.';
@@ -174,5 +212,72 @@ describe('answered() rules whether a reply answers a buyer question', () => {
 
     await expect(answered(QUESTION, REPLY, deps)).rejects.toThrow();
     expect(calls).toHaveLength(1);
+  });
+});
+
+describe("judgeFor(learner) is never a model of the learner's vendor", () => {
+  test.each<[string, string | undefined, string]>([
+    ['anthropic/claude-haiku-5.5', undefined, 'openai/gpt-6-luna'],
+    ['anthropic/claude-sonnet-5', undefined, 'openai/gpt-6-luna'],
+    ['deepseek/deepseek-v4.1-flash-1214', undefined, 'anthropic/claude-haiku-5.5'],
+    ['openai/gpt-6-luna', undefined, 'anthropic/claude-haiku-5.5'],
+    ['deepseek/deepseek-v4.1-flash-1214', 'deepseek/other-judge', 'openai/gpt-6-luna'],
+    ['anthropic/claude-haiku-5.5', 'fake/other-judge', 'fake/other-judge'],
+  ])('learner %s with JUDGE_MODEL %s is judged by %s', (learner, env, expected) => {
+    vi.stubEnv('JUDGE_MODEL', env);
+
+    expect(judgeFor(learner)).toBe(expected);
+  });
+});
+
+describe('the openai/gpt-6-luna judge asks for low reasoning', () => {
+  // The real chat(), with the network replaced; returns the request body.
+  const stub = (content: object) => {
+    vi.stubEnv('OPENROUTER_API_KEY', 'sk-or-test');
+    const bodies: { model: string; reasoning?: object }[] = [];
+    vi.stubGlobal('fetch', async (_url: string, init: { body: string }) => {
+      bodies.push(JSON.parse(init.body));
+      const message = { role: 'assistant', content: JSON.stringify(content) };
+      return Response.json({ choices: [{ message }], usage: { cost: 0.0001 } });
+    });
+    return bodies;
+  };
+
+  test('judging a note for a learner from the default judge vendor', async () => {
+    vi.stubEnv('JUDGE_MODEL', undefined);
+    const bodies = stub(VERDICT);
+
+    await judge(NOTE, EVIDENCE, { chat, model: judgeFor('anthropic/claude-haiku-5.5') });
+
+    expect(bodies.map((b) => [b.model, b.reasoning])).toEqual([['openai/gpt-6-luna', { effort: 'low' }]]);
+  });
+
+  test('grading a reply', async () => {
+    vi.stubEnv('JUDGE_MODEL', undefined);
+    const bodies = stub({ answered: true, reason: 'It says how.' });
+
+    await answered('Can I reply by email?', 'Yes.', { chat, model: judgeFor('anthropic/claude-haiku-5.5') });
+
+    expect(bodies.map((b) => [b.model, b.reasoning])).toEqual([['openai/gpt-6-luna', { effort: 'low' }]]);
+  });
+
+  test('when JUDGE_MODEL names it, as for a check:live run with that judge', async () => {
+    vi.stubEnv('JUDGE_MODEL', 'openai/gpt-6-luna');
+    const bodies = stub(VERDICT);
+
+    await judge(NOTE, EVIDENCE);
+
+    expect(bodies.map((b) => [b.model, b.reasoning])).toEqual([['openai/gpt-6-luna', { effort: 'low' }]]);
+  });
+
+  test('another judge is sent no reasoning setting', async () => {
+    vi.stubEnv('JUDGE_MODEL', undefined);
+    const bodies = stub(VERDICT);
+
+    await judge(NOTE, EVIDENCE, { chat, model: judgeFor('deepseek/deepseek-v4.1-flash-1214') });
+
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]!.model).toBe('anthropic/claude-haiku-5.5');
+    expect(bodies[0]).not.toHaveProperty('reasoning');
   });
 });

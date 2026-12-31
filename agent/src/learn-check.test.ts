@@ -1,9 +1,22 @@
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
 import { loadMemory, type Memory } from './memory.ts';
 import type { Message } from './openrouter.ts';
@@ -22,9 +35,20 @@ vi.setConfig({ testTimeout: 60_000, hookTimeout: 30_000 });
 const AGENT = new URL('../', import.meta.url);
 const JUDGE = 'fake/judge'; // not a call model: the fakes tell the two apart by name
 
+// The script runs from a throwaway copy of the package, so the run files it deletes are never real ones.
+const APP = pathToFileURL(`${realpathSync(mkdtempSync(join(tmpdir(), 'zz-learn-check-app-')))}/`);
+cpSync(new URL('src/', AGENT), new URL('src/', APP), { recursive: true });
+cpSync(new URL('package.json', AGENT), new URL('package.json', APP));
+symlinkSync(fileURLToPath(new URL('node_modules', AGENT)), fileURLToPath(new URL('node_modules', APP)));
+const APP_MEMORY = new URL('memory/', APP);
+afterAll(() => {
+  unlinkSync(new URL('node_modules', APP));
+  rmSync(APP, { recursive: true, force: true });
+});
+
 const FAKE_LEARN = `
   export async function learnCommand(name, url) {
-    const res = await fetch(process.env.FAKE_SERVER + '/learn', { method: 'POST', body: JSON.stringify({ name, url }) });
+    const res = await fetch(process.env.FAKE_SERVER + '/learn', { method: 'POST', body: JSON.stringify({ name, url, model: process.env.LEARN_MODEL }) });
     const out = await res.json();
     if (out.error) throw new Error(out.error);
     return out;
@@ -34,7 +58,7 @@ const PRELOAD = `data:text/javascript,${encodeURIComponent(`
   import { registerHooks } from 'node:module';
   registerHooks({
     load(url, context, nextLoad) {
-      if (url !== ${JSON.stringify(new URL('src/learn.ts', AGENT).href)}) return nextLoad(url, context);
+      if (url !== ${JSON.stringify(new URL('src/learn.ts', APP).href)}) return nextLoad(url, context);
       return { format: 'module', source: ${JSON.stringify(FAKE_LEARN)}, shortCircuit: true };
     },
   });
@@ -73,21 +97,29 @@ const AC3_ANSWER = 'It is a free encyclopedia. Press the pencil, type, then pres
 const isAccountQuestion = (question: string) => /do i need an account to edit a wikipedia page\?/i.test(question);
 const isAc3Question = (question: string) => /what is wikipedia and how do i edit a page/i.test(question);
 
-type Sent = { model: string; messages: Message[]; provider: { max_price: object } };
+type Sent = { model: string; messages: Message[]; provider: { max_price: object }; reasoning?: object };
 type Script = {
   learn: (run: number) => Outcome;
   answer?: (question: string, system: string) => string; // a thrown error becomes a 402
   verdict?: (request: string) => 'ok' | 'wider' | 'unsupported';
   judgeEnv?: string;
+  learnEnv?: string;
+  files?: string[]; // what is in agent/memory before the script starts
 };
 
 const textOf = (sent: Sent) => sent.messages.map((m) => String(m.content)).join('\n');
 
 async function check(args: string[], script: Script) {
-  const runs: { name: string; url: string }[] = [];
+  const runs: { name: string; url: string; model?: string }[] = [];
+  let atStart: string[] | undefined; // the memory folder when the first learn run began
+  rmSync(APP_MEMORY, { recursive: true, force: true });
+  if (script.files) {
+    mkdirSync(APP_MEMORY);
+    for (const file of script.files) writeFileSync(new URL(file, APP_MEMORY), 'from before');
+  }
   const asked: Sent[] = []; // the call model's requests
   const judged: Sent[] = [];
-  const expected = Number(args[0] ?? 5);
+  const expected = Number(args.find((a) => /^\d+$/.test(a)) ?? 5);
   const held: (() => void)[] = [];
   let atOnce = 0; // the most learn runs that were going at the same time
 
@@ -102,6 +134,10 @@ async function check(args: string[], script: Script) {
       };
       if (req.url === '/learn') {
         runs.push(sent);
+        if (script.files) {
+          atStart ??= readdirSync(APP_MEMORY).sort();
+          writeFileSync(new URL(`${sent.name}.trace.jsonl`, APP_MEMORY), 'from this run');
+        }
         const run = Number(/(\d+)$/.exec(sent.name)?.[1]);
         const out = script.learn(run);
         // A failed run is told at once. The others wait until every run has started (or 3 seconds, if the runs
@@ -120,6 +156,11 @@ async function check(args: string[], script: Script) {
           judged.push(sent);
           const verdict = script.verdict?.(textOf(sent)) ?? 'ok';
           content = JSON.stringify({ verdict, scope: 'product', reason: 'fake ruling' });
+        } else if (textOf(sent).startsWith('You check a note')) {
+          // A grading by a real model's name, when the script has to switch judges.
+          asked.push(sent);
+          const verdict = script.verdict?.(textOf(sent)) ?? 'ok';
+          content = JSON.stringify({ verdict, scope: 'product', reason: 'fake ruling' });
         } else {
           asked.push(sent);
           const question = String(sent.messages.at(-1).content);
@@ -134,11 +175,12 @@ async function check(args: string[], script: Script) {
   });
   await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
   const child = spawn(process.execPath, ['--import', PRELOAD, 'src/learn-check.ts', ...args], {
-    cwd: AGENT,
+    cwd: APP,
     env: {
       ...process.env,
       OPENROUTER_API_KEY: 'test-key',
       JUDGE_MODEL: script.judgeEnv ?? JUDGE,
+      LEARN_MODEL: script.learnEnv ?? '',
       FAKE_SERVER: `http://127.0.0.1:${(api.address() as AddressInfo).port}`,
     },
     timeout: 30_000,
@@ -158,7 +200,8 @@ async function check(args: string[], script: Script) {
     return found[0]!;
   };
   const total = () => stdout.split('\n').filter((l) => /total/i.test(l)).join('\n');
-  return { code, stdout, stderr, runs, asked, judged, atOnce, line, total };
+  const files = existsSync(APP_MEMORY) ? readdirSync(APP_MEMORY).sort() : [];
+  return { code, stdout, stderr, runs, asked, judged, atOnce, line, total, atStart, files };
 }
 
 describe('a run that throws is reported as failed and the other runs are still graded (fake learn)', () => {
@@ -360,6 +403,102 @@ describe('check:learn passes 5 of 5 live and prints the total cost', () => {
     const { scripts } = JSON.parse(readFileSync(new URL('package.json', AGENT), 'utf8'));
 
     expect(scripts['check:learn']).toBe('node --env-file=.env.local src/learn-check.ts');
+  });
+});
+
+describe('an account rule that is denied is not a claim that editing needs an account', () => {
+  const fact = (text: string): Partial<Memory> => ({ facts: [{ topic: 'editing', text, ...note }] });
+
+  test.each([
+    'You do not need an account to edit.',
+    "You don't need an account to edit.",
+    'You don’t need an account to edit.',
+    'No one needs an account to edit.',
+    'There is no need to log in first to edit.',
+  ])('passes: %s', async (text) => {
+    const result = await check(['1'], { learn: () => learned({ ...good(1), ...fact(text) }) });
+
+    expect(result.line(1)).toMatch(/\bPASS/);
+    expect(result.code).toBe(0);
+  });
+
+  test.each([
+    'You need an account to edit.',
+    'Now you need an account to edit.',
+    'Note that you need an account to edit.',
+    'If you have not signed up with us yet, then you need an account to edit.',
+    'You do not need an account to read. You need an account to edit.',
+  ])('fails: %s', async (text) => {
+    const result = await check(['1'], { learn: () => learned({ ...good(1), ...fact(text) }) });
+
+    expect(result.line(1)).toMatch(/\bFAIL/);
+    expect(result.line(1)).toContain(`says editing needs an account or log in: ${text}`);
+    expect(result.code).toBe(1);
+  });
+});
+
+describe('before the runs, only the earlier run files of check:learn are deleted', () => {
+  const OWN = [
+    'wikipedia-run1.json',
+    'wikipedia-run1.partial.json',
+    'wikipedia-run1.prev.json',
+    'wikipedia-run1.trace.jsonl',
+    'wikipedia-run2.json',
+    'wikipedia-run7.trace.jsonl', // from an earlier, larger check
+    'wikipedia-run12.json',
+  ];
+  const OTHERS = [
+    'britannica-run1.json',
+    'check-call.json',
+    'my-wikipedia-run1.json',
+    'spend.jsonl',
+    'wikipedia-run.json',
+    'wikipedia-run1-notes.json',
+    'wikipedia-runway.json',
+    'wikipedia.json',
+    'wikipedia.prev.json',
+    'wikipedia.trace.jsonl',
+  ];
+
+  test('they are gone when the first run starts, every other file stays, and so do the new run files', async () => {
+    const result = await check(['2'], { learn: (run) => learned(good(run)), files: [...OWN, ...OTHERS] });
+
+    expect(result.stderr).toBe('');
+    expect(result.atStart).toEqual([...OTHERS].sort());
+    expect(result.files).toEqual([...OTHERS, 'wikipedia-run1.trace.jsonl', 'wikipedia-run2.trace.jsonl'].sort());
+  });
+});
+
+describe('check:learn takes model=<id> and passes it to the learn runs', () => {
+  const MODEL = 'vendor-x/learner-1.5';
+  const made = (run: number) => learned({ ...good(run), model: MODEL });
+
+  test('after the number of runs', async () => {
+    const result = await check(['2', `model=${MODEL}`], { learn: made });
+
+    expect(result.stderr).toBe('');
+    expect(result.runs.map((r) => r.model)).toEqual([MODEL, MODEL]);
+    expect(result.code).toBe(0);
+  });
+
+  test('alone, with 5 runs, and over a LEARN_MODEL that was already set', async () => {
+    const result = await check([`model=${MODEL}`], { learn: made, learnEnv: 'vendor-y/from-env' });
+
+    expect(result.stderr).toBe('');
+    expect(result.runs.map((r) => r.model)).toEqual(Array(5).fill(MODEL));
+    expect(result.code).toBe(0);
+  });
+
+  test("a learner from the judge's vendor has its answers graded by openai/gpt-6-luna with low reasoning", async () => {
+    const result = await check(['1', 'model=fake/learner'], {
+      learn: () => learned({ ...good(1), model: 'fake/learner', judge: 'openai/gpt-6-luna' }),
+    });
+
+    const gradings = result.asked.filter((r) => textOf(r).startsWith('You check a note'));
+    expect(result.judged.map((r) => r.model)).toEqual([]); // none by fake/judge
+    expect(gradings.map((r) => [r.model, r.reasoning])).toEqual(Array(2).fill(['openai/gpt-6-luna', { effort: 'low' }]));
+    expect(result.line(1)).toMatch(/\bPASS/);
+    expect(result.code).toBe(0);
   });
 });
 

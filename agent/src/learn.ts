@@ -1,14 +1,18 @@
 import { z } from 'zod';
 import { openBrowser } from './browser.ts';
 import { createEvidence } from './evidence.ts';
-import { judgeModel } from './judge.ts';
+import { judgeFor } from './judge.ts';
 import { type Memory, backupMemory, hasMemory, loadMemory, oldTaskCount, openTrace, saveMemory } from './memory.ts';
 import { type Message, type Tool, chat } from './openrouter.ts';
 import { selfCheck } from './self-check.ts';
 import { moneyLimit, spendLine } from './spend.ts';
 import { tryTask } from './try.ts';
 
-const MAX_STEPS = 80;
+const MAX_STEPS = 60; // browsing only
+const MAX_SAVES = 50; // refused ones too
+const MAX_TURNS = MAX_STEPS + MAX_SAVES + 20; // the 20 are for turns that are neither, so they cannot go on for ever
+const BROWSING = ['open', 'click', 'type', 'more', 'screenshot'];
+const SAVING = ['save_fact', 'save_task', 'forget'];
 const WRAP_AT = 0.8; // share of any limit
 const MAX_MS = 15 * 60_000;
 const MAX_COST = 0.5;
@@ -33,7 +37,9 @@ type TraceLine = {
 const CUT = 300;
 const FULL_ARGS = ['save_fact', 'save_task', 'finish'];
 
-const quotes = z.array(z.string()).describe('1 to 3 passages copied word for word from pages you read');
+const FACT_QUOTES = 3;
+const TASK_QUOTES = 8; // about one per step
+const quotes = (max: number) => z.array(z.string()).describe(`1 to ${max} passages copied word for word from pages you read`);
 
 const TOOLS = {
   open: ['Open an address on the product site.', z.object({ url: z.string() })],
@@ -41,14 +47,25 @@ const TOOLS = {
   type: ['Type into a field by its ref.', z.object({ ref: z.string(), text: z.string() })],
   more: ['Read the next part of a long page.', z.object({})],
   screenshot: ['See the visible page as a picture, for what the text cannot show.', z.object({})],
-  save_fact: ['Save a fact. The same topic replaces.', z.object({ topic: z.string(), text: z.string(), quotes })],
-  save_task: ['Save how to do a task. The same title replaces.', z.object({ title: z.string(), steps: z.array(z.string()), quotes })],
+  save_fact: ['Save a fact. The same topic replaces.', z.object({ topic: z.string(), text: z.string(), quotes: quotes(FACT_QUOTES) })],
+  save_task: ['Save how to do a task. The same title replaces.', z.object({ title: z.string(), steps: z.array(z.string()), quotes: quotes(TASK_QUOTES) })],
   forget: ['Remove a saved fact or task.', z.object({ title: z.string().describe('fact topic or task title') })],
   finish: [
     'End the run.',
     z.object({ summary: z.string().describe('what it is and who it is for'), main_tasks: z.array(z.string()).min(1) }),
   ],
 } as const;
+
+// A correct example for each rule a save can break, told apart by the wording of the refusal.
+const EXAMPLES: [rule: string, example: string][] = [
+  ['copy without cutting', 'quote one unbroken sentence such as "Select Save to keep your changes"'],
+  ['quotes, each of', '["Select Save to keep your changes"]'],
+  ['is not on any page', 'where a page reads "Select Save to keep your changes", quote exactly those words'],
+  ['the note is', 'for a quote about one screen write "On this screen, Save keeps a draft", not "Drafts are always saved"'],
+  ['from 2 different pages', 'quote it from two ordinary pages, or write "On this page, ..." and claim no more'],
+  ['notes are limited', 'forget a minor note first, or write "Search: type a name, press Enter"'],
+  ['was tried in the browser', 'leave that task as it is and save a different one'],
+];
 
 const tools: Tool[] = Object.entries(TOOLS).map(([name, [description, args]]) => ({
   type: 'function',
@@ -77,13 +94,15 @@ export async function learn(
     browser: Awaited<ReturnType<typeof openBrowser>>;
     model: string;
     trace: (line: TraceLine) => void;
-    // A second run over a saved memory, reading for what it could not answer. It returns what is saved at a limit.
-    resume?: { memory: Memory; questions: string[]; maxSteps: number; maxCost: number };
+    // A second run over a saved memory, reading for what it could not answer. It returns what is saved at a limit
+    // or an error.
+    resume?: { memory: Memory; questions: string[]; maxSteps: number; maxCost: number; maxMs?: number };
   },
 ): Promise<{ memory: Memory; costUsd: number; steps: number; pages: number }> {
   const { browser, model, resume } = deps;
   const maxSteps = resume?.maxSteps ?? MAX_STEPS;
   const maxCost = resume?.maxCost ?? moneyLimit(MAX_COST);
+  const maxMs = resume?.maxMs ?? MAX_MS;
   let facts: Memory['facts'] = resume?.memory.facts ?? [];
   let tasks: Memory['tasks'] = resume?.memory.tasks ?? [];
   const log: string[] = [];
@@ -91,11 +110,14 @@ export async function learn(
   const pages = new Set<string>();
   let here = url; // the page last read, which is the source of what gets saved
   let costUsd = 0;
-  let steps = 0;
+  let steps = 0; // turns, which is what the trace and the result count
+  let browsed = 0;
+  let saves = 0;
+  const refusals = new Map<string, number>(); // by note title
   let idle = 0;
   let shots = 0;
   let judged: TraceLine['judge']; // this step's ruling
-  const checker = judgeModel();
+  const checker = judgeFor(model);
 
   const addView = (content: Extract<Message, { role: 'user' }>['content']) => {
     views = [...views.slice(-1), { role: 'user', content }];
@@ -131,8 +153,8 @@ export async function learn(
   const evidence = createEvidence({ chat: paid, model: checker });
 
   // The evidence and scope to save with a note, or why it is refused.
-  async function check(note: string, quoted: string[]) {
-    const checked = await evidence.check(note, quoted, here);
+  async function check(note: string, quoted: string[], max: number) {
+    const checked = await evidence.check(note, quoted, here, max);
     judged = evidence.ruling();
     return checked;
   }
@@ -173,7 +195,7 @@ export async function learn(
         const add = (f: Memory['facts'][number]) =>
           put(facts, f, (o) => o.topic === f.topic, (next) => shown(next, tasks).length);
         add(fact as Memory['facts'][number]); // too long is refused before the judge is paid
-        const checked = await check(`${args.topic}: ${args.text}`, args.quotes);
+        const checked = await check(`${args.topic}: ${args.text}`, args.quotes, FACT_QUOTES);
         if (typeof checked === 'string') return checked;
         facts = add({ ...fact, ...checked });
         return 'saved';
@@ -185,7 +207,7 @@ export async function learn(
           put(tasks, t, (o) => o.title === t.title, (next) => shown(facts, next).length);
         add(task as Memory['tasks'][number]);
         const steps = (args.steps as string[]).map((step, i) => `${i + 1}. ${step}`);
-        const checked = await check([args.title, ...steps].join('\n'), args.quotes);
+        const checked = await check([args.title, ...steps].join('\n'), args.quotes, TASK_QUOTES);
         if (typeof checked === 'string') return checked;
         tasks = add({ ...task, ...checked });
         return 'saved';
@@ -212,6 +234,18 @@ export async function learn(
     }
   }
 
+  // A refused save is answered with the rule's example, and from the third time for one title with a way out.
+  const explain = (json: string, outcome: string) => {
+    const example = EXAMPLES.find(([rule]) => outcome.includes(rule))?.[1];
+    if (!outcome.includes('refused:') || !example) return outcome;
+    const { topic, title } = JSON.parse(json);
+    const key = titleKey(String(topic ?? title));
+    const times = (refusals.get(key) ?? 0) + 1;
+    refusals.set(key, times);
+    const out = times < 3 ? '' : ` Refused ${times} times: drop it, or read another page.`;
+    return `${outcome} (e.g. ${example})${out}`;
+  };
+
   const started = Date.now();
 
   // What is used of each limit, told to the model with every result.
@@ -219,10 +253,10 @@ export async function learn(
     const ms = Date.now() - started;
     const notes = shown(facts, tasks).length;
     const line =
-      `Step ${steps} of ${maxSteps} | $${costUsd.toFixed(2)} of $${maxCost.toFixed(2)} | ` +
-      `${Math.floor(ms / 60_000)} of ${MAX_MS / 60_000} min | ` +
+      `Step ${browsed} of ${maxSteps} | saves ${saves} of ${MAX_SAVES} | $${costUsd.toFixed(2)} of $${maxCost.toFixed(2)} | ` +
+      `${Math.floor(ms / 60_000)} of ${Math.floor(maxMs / 60_000)} min | ` +
       `notes ${notes.toLocaleString('en-US')} of ${MAX_NOTES.toLocaleString('en-US')} characters`;
-    const used = Math.max(steps / maxSteps, costUsd / maxCost, ms / MAX_MS, notes / MAX_NOTES);
+    const used = Math.max(browsed / maxSteps, saves / MAX_SAVES, costUsd / maxCost, ms / maxMs, notes / MAX_NOTES);
     return used >= WRAP_AT ? `${line}\nWrap up now: save what is missing, then finish.` : line;
   };
 
@@ -236,82 +270,107 @@ export async function learn(
     ? `\nRead the site for the answers to these questions, save them as notes, then call finish:\n${resume.questions.join('\n')}`
     : '';
 
-  await read(await browser.open(url));
-  let result = 'The start page is open.';
+  async function explore() {
+    await read(await browser.open(url));
+    let result = 'The start page is open.';
 
-  for (;;) {
-    const limit =
-      steps >= maxSteps ? 'step' : Date.now() - started >= MAX_MS ? 'time' : costUsd >= maxCost ? 'money' : undefined;
-    if (limit && resume) return saved(resume.memory.summary, resume.memory.gaps);
-    if (limit) result += `\nThe ${limit} limit is reached. This is the last turn: call finish now.`;
+    for (;;) {
+      const limit =
+        browsed >= maxSteps
+          ? 'step'
+          : saves >= MAX_SAVES
+            ? 'save'
+            : steps >= MAX_TURNS
+              ? 'turn'
+              : Date.now() - started >= maxMs
+                ? 'time'
+                : costUsd >= maxCost
+                  ? 'money'
+                  : undefined;
+      if (limit && resume) return saved(resume.memory.summary, resume.memory.gaps);
+      if (limit) result += `\nThe ${limit} limit is reached. This is the last turn: call finish now.`;
 
-    const spentBefore = costUsd;
-    judged = undefined;
-    const reply = await deps.chat(
-      model,
-      [
-        { role: 'system', content: system(url) },
-        { role: 'user', content: `Saved notes: ${shown(facts, tasks)}\nActions so far:\n${log.join('\n')}${asked}` },
-        ...views,
-        { role: 'user', content: `Last result: ${result}\n${status()}` },
-      ],
-      MAX_PRICE,
-      tools,
-    );
-    steps++;
-    costUsd += reply.costUsd;
+      const spentBefore = costUsd;
+      judged = undefined;
+      const reply = await deps.chat(
+        model,
+        [
+          { role: 'system', content: system(url) },
+          { role: 'user', content: `Saved notes: ${shown(facts, tasks)}\nActions so far:\n${log.join('\n')}${asked}` },
+          ...views,
+          { role: 'user', content: `Last result: ${result}\n${status()}` },
+        ],
+        MAX_PRICE,
+        tools,
+      );
+      steps++;
+      costUsd += reply.costUsd;
 
-    const call = reply.message.role === 'assistant' ? reply.message.tool_calls?.[0]?.function : undefined;
-    const record = (outcome: string) => {
-      const tool = call?.name ?? '';
-      const args = call?.arguments ?? '';
-      deps.trace({
-        step: steps,
-        tool,
-        args: FULL_ARGS.includes(tool) ? args : args.slice(0, CUT),
-        result: outcome.slice(0, CUT),
-        costUsd: costUsd - spentBefore,
-        judge: judged,
-      });
-    };
-    // On the last turn only a finish counts.
-    if (limit && call?.name !== 'finish') {
-      record(`not run: the ${limit} limit is reached`);
-      throw new Error(`stopped at the ${limit} limit without finishing`);
+      const call = reply.message.role === 'assistant' ? reply.message.tool_calls?.[0]?.function : undefined;
+      const record = (outcome: string) => {
+        const tool = call?.name ?? '';
+        const args = call?.arguments ?? '';
+        deps.trace({
+          step: steps,
+          tool,
+          args: FULL_ARGS.includes(tool) ? args : args.slice(0, CUT),
+          result: outcome.slice(0, CUT),
+          costUsd: costUsd - spentBefore,
+          judge: judged,
+        });
+      };
+      // On the last turn only a finish counts.
+      if (limit && call?.name !== 'finish') {
+        record(`not run: the ${limit} limit is reached`);
+        throw new Error(`stopped at the ${limit} limit without finishing`);
+      }
+      if (!call) {
+        result = 'You called no tool. Call one tool.';
+        record(result);
+        if (++idle === 3) throw new Error('the model stopped calling tools');
+        continue;
+      }
+      idle = 0;
+      if (BROWSING.includes(call.name)) browsed++;
+      if (SAVING.includes(call.name)) saves++;
+
+      let outcome: Awaited<ReturnType<typeof run>>;
+      try {
+        outcome = Object.hasOwn(TOOLS, call.name)
+          ? await run(call.name as keyof typeof TOOLS, call.arguments, limit !== undefined)
+          : `there is no tool ${call.name}`;
+      } catch (err) {
+        outcome = `failed: ${(err as Error).message.split('\n')[0]}`;
+      }
+      if (SAVING.includes(call.name) && typeof outcome === 'string') outcome = explain(call.arguments, outcome);
+      record(typeof outcome === 'string' ? outcome : 'finished');
+      if (evidence.judgeErrors() === 3) throw new Error('judge unavailable');
+      if (typeof outcome !== 'string') return saved(outcome.summary, outcome.gaps);
+      result = outcome;
+      if (limit) throw new Error(`stopped at the ${limit} limit: ${result}`);
+      log.push(`${call.name} ${call.arguments.slice(0, 100).replaceAll('\n', ' ')}: ${result.slice(0, 200)}`);
     }
-    if (!call) {
-      result = 'You called no tool. Call one tool.';
-      record(result);
-      if (++idle === 3) throw new Error('the model stopped calling tools');
-      continue;
-    }
-    idle = 0;
+  }
 
-    let outcome: Awaited<ReturnType<typeof run>>;
-    try {
-      outcome = Object.hasOwn(TOOLS, call.name)
-        ? await run(call.name as keyof typeof TOOLS, call.arguments, limit !== undefined)
-        : `there is no tool ${call.name}`;
-    } catch (err) {
-      outcome = `failed: ${(err as Error).message.split('\n')[0]}`;
-    }
-    record(typeof outcome === 'string' ? outcome : 'finished');
-    if (evidence.judgeErrors() === 3) throw new Error('judge unavailable');
-    if (typeof outcome !== 'string') return saved(outcome.summary, outcome.gaps);
-    result = outcome;
-    if (limit) throw new Error(`stopped at the ${limit} limit: ${result}`);
-    log.push(`${call.name} ${call.arguments.slice(0, 100).replaceAll('\n', ' ')}: ${result.slice(0, 200)}`);
+  try {
+    return await explore();
+  } catch (err) {
+    if (!resume) throw err;
+    console.log(`extra read cut short: ${(err as Error).message.split('\n')[0]}`);
+    return saved(resume.memory.summary, resume.memory.gaps);
   }
 }
 
 // Tries the saved tasks in the browser, then self-checks. Each result is saved as it comes, so what is on disk
-// stays when this throws. It has its own money and time limits, checked before every call.
+// stays when this throws. It has its own money and time limits, checked before every call. oldTasks is the task
+// count of the memory that the learn run replaced.
 async function prove(
   memory: Memory,
   deps: { chat: typeof chat; browser: Awaited<ReturnType<typeof openBrowser>>; model: string; trace: (line: object) => void },
+  oldTasks: number,
 ) {
   const { model, trace } = deps;
-  const judge = judgeModel();
+  const judge = judgeFor(model);
   const maxCost = moneyLimit(MAX_COST);
   const started = Date.now();
   const timeLeft = () => MAX_MS - (Date.now() - started);
@@ -337,8 +396,14 @@ async function prove(
   }
 
   const read = async (current: Memory, questions: string[]) => {
-    const resume = { memory: current, questions, maxSteps: 20, maxCost: maxCost - spent };
+    // It stops at 70% of the money and time, so the re-check has room.
+    const limits = { maxCost: 0.7 * maxCost - spent, maxMs: timeLeft() - 0.3 * MAX_MS };
+    const resume = { memory: current, questions, maxSteps: 20, ...limits };
     const next = (await learn(current.name, current.url, { ...deps, chat: capped, resume })).memory;
+    if (next.tasks.length * 2 < oldTasks) {
+      saveMemory(next, 'partial.json');
+      throw new Error(`the extra read left ${next.tasks.length} tasks, under half of the old ${oldTasks}; not saved`);
+    }
     saveMemory(next);
     return next;
   };
@@ -382,7 +447,7 @@ export async function learnCommand(name: string, url: string) {
     backupMemory(name);
     saveMemory(memory);
     try {
-      await prove(memory, { chat: counted, browser, model, trace });
+      await prove(memory, { chat: counted, browser, model, trace }, oldTasks);
     } catch (err) {
       console.log(`try and self-check stopped: ${(err as Error).message.split('\n')[0]}`);
     }

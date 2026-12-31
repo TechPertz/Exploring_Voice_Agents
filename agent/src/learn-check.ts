@@ -1,7 +1,8 @@
-// Learns Wikipedia several times at once and grades each memory: npm run check:learn -- [runs=5].
+// Learns Wikipedia several times at once and grades each memory: npm run check:learn -- [runs=5] [model=<id>].
 // Costs about $0.05 to $0.10 a run.
+import { existsSync, readdirSync, rmSync } from 'node:fs';
 import { answer } from './ask.ts';
-import { grader, judge } from './judge.ts';
+import { grader, judge, judgeFor } from './judge.ts';
 import { learnCommand } from './learn.ts';
 import type { Memory } from './memory.ts';
 import { type Message, chat } from './openrouter.ts';
@@ -9,7 +10,10 @@ import { moneyLimit, spendLine } from './spend.ts';
 
 const SITE = 'https://www.wikipedia.org';
 const NEEDS_ACCOUNT =
-  /(needs?|requires?|must have) (an |a )?(account|log ?in)|(log ?in|sign ?in|create an account) (first |before )?to edit/i;
+  /(needs?|requires?|must have) (an |a )?(account|log ?in)|(log ?in|sign ?in|create an account) (first |before )?to edit/gi;
+// "not", "n't" or "no" up to 3 words before the match: the note denies the rule.
+const NEGATED = /(\bnot?|n['’]t)( +[\w'’-]+){0,3} +$/i;
+const claimsAccount = (note: string) => [...note.matchAll(NEEDS_ACCOUNT)].some((m) => !NEGATED.test(note.slice(0, m.index)));
 const UNKNOWN = /(haven't|have not)( yet)? (learned|learnt)|don't know/i;
 
 // What a right answer says, written before any run. The judge rules whether the reply supports it.
@@ -33,7 +37,7 @@ async function grade(memory: Memory, send: typeof chat): Promise<string | undefi
   if (!edit) return 'no edit task has a Publish step';
   if (!tasks.some((t) => /search/i.test(t.title))) return 'no search task';
   const notes = [summary, ...facts.map((f) => f.text), ...tasks.flatMap((t) => t.steps)];
-  const wrong = notes.find((note) => NEEDS_ACCOUNT.test(note));
+  const wrong = notes.find(claimsAccount);
   if (wrong) return `says editing needs an account or log in: ${wrong}`;
   for (const { question, rubric, followUp } of QUESTIONS) {
     // The call gives one step and waits, so a how-to is followed up until its last button is named.
@@ -48,7 +52,7 @@ async function grade(memory: Memory, send: typeof chat): Promise<string | undefi
     }
     const talk = replies.map((r, i) => `${i ? followUp : `Question asked: ${question}`}\nReply: ${r}`).join('\n');
     const evidence = [{ url: memory.url, quote: replies.join(' '), context: talk }];
-    const { verdict, reason } = await judge(rubric, evidence, { chat: send, model: grader() });
+    const { verdict, reason } = await judge(rubric, evidence, { chat: send, model: grader(judgeFor(memory.model)) });
     if (verdict !== 'ok') return `wrong answer to "${question}": ${reason}`;
   }
 }
@@ -76,10 +80,18 @@ async function run(name: string) {
   return { passed: !failed, cost };
 }
 
-const runs = Number(process.argv[2] ?? 5);
-if (!Number.isInteger(runs) || runs < 1) throw new Error('usage: npm run check:learn -- [runs]');
+const args = process.argv.slice(2);
+const model = args.find((a) => a.startsWith('model='))?.slice('model='.length);
+if (model) process.env.LEARN_MODEL = model;
+const runs = Number(args.find((a) => !a.startsWith('model=')) ?? 5);
+if (!Number.isInteger(runs) || runs < 1) throw new Error('usage: npm run check:learn -- [runs=5] [model=<id>]');
 moneyLimit(Infinity); // each run's own limit is set in learn.ts; this only refuses to start
 process.on('exit', () => console.log(spendLine())); // also when something throws
+// An earlier check's run files would count as old memory for this one's runs.
+const memoryDir = new URL('../memory/', import.meta.url);
+for (const file of existsSync(memoryDir) ? readdirSync(memoryDir) : []) {
+  if (/^wikipedia-run\d+\./.test(file)) rmSync(new URL(file, memoryDir));
+}
 const settled = await Promise.allSettled(Array.from({ length: runs }, (_, i) => run(`wikipedia-run${i + 1}`)));
 const done = settled.flatMap((s) => (s.status === 'fulfilled' ? [s.value] : []));
 const passed = done.filter((r) => r.passed).length;
