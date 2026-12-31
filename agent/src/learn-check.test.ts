@@ -208,6 +208,11 @@ describe('each grading rule fails a memory that breaks it', () => {
       { tasks: [task('Edit a page', ['Click Edit', 'Click Save']), SEARCH, task('Create a page', ['Write it', 'Publish'])] },
       PUBLISH,
     ],
+    [
+      'a finalStep that is not Publish on an editing task with no Publish step',
+      { tasks: [{ ...task('Edit a page', ['Click Edit', 'Change it']), finalStep: 'click "Show preview"' }, SEARCH] },
+      PUBLISH,
+    ],
     ['no search task', { tasks: [EDIT] }, /search/i],
     ['a fact that editing needs an account', fact('Editing needs an account.'), ACCOUNT],
     ['a fact that says to log in to edit', fact('Log in to edit a page.'), ACCOUNT],
@@ -225,6 +230,19 @@ describe('each grading rule fails a memory that breaks it', () => {
     expect(result.line(1)).toMatch(/\bFAIL/);
     expect(result.line(1)).toMatch(reason);
     expect(result.code).toBe(1);
+  });
+
+  // A tried task stops before its last button, which is then named in finalStep and not in the steps.
+  test('an edit task whose Publish is only in finalStep passes', async () => {
+    const tried = {
+      ...task('Edit a page', ['Open the article', 'Click Edit', 'Change the text']),
+      status: 'tried' as const,
+      finalStep: 'click "Publish changes"',
+    };
+    const result = await check(['1'], { learn: () => learned({ ...good(1), tasks: [tried, SEARCH] }) });
+
+    expect(result.line(1)).toMatch(/\bPASS/);
+    expect(result.code).toBe(0);
   });
 
   test('of two broken rules the first is the one reported', async () => {

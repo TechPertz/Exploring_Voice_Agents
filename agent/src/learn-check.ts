@@ -27,7 +27,8 @@ const QUESTIONS = [
 // The first check the memory fails, if any.
 async function grade(memory: Memory, send: typeof chat): Promise<string | undefined> {
   const { summary, facts, tasks } = memory;
-  const edit = tasks.find((t) => /edit/i.test(t.title) && t.steps.some((s) => /publish/i.test(s)));
+  // A tried task names its last button in finalStep.
+  const edit = tasks.find((t) => /edit/i.test(t.title) && [...t.steps, t.finalStep].some((s) => /publish/i.test(s ?? '')));
   if (!edit) return 'no edit task has a Publish step';
   if (!tasks.some((t) => /search/i.test(t.title))) return 'no search task';
   const notes = [summary, ...facts.map((f) => f.text), ...tasks.flatMap((t) => t.steps)];

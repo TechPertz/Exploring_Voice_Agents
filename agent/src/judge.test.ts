@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import { judge } from './judge.ts';
+import { answered, judge } from './judge.ts';
 import type { Message, chat } from './openrouter.ts';
 
 afterEach(() => {
@@ -126,5 +126,47 @@ describe('the url, quote and context of each piece of evidence are in the reques
       expect(text).toContain(quote);
       expect(text).toContain(context);
     }
+  });
+});
+
+describe('answered() rules whether a reply answers a buyer question', () => {
+  const QUESTION = 'Can I reply to a ticket by phone?';
+  const REPLY = 'You can reply to a ticket by email from your own inbox.';
+
+  test.each([
+    [true, 'The reply says how to do it.', 0.00012],
+    [false, 'The reply is about email, not phone.', 0],
+  ])('answered %s is returned with the reason and the cost', async (ruled, reason, costUsd) => {
+    const { calls, deps } = fake(JSON.stringify({ answered: ruled, reason }), costUsd);
+
+    const result = await answered(QUESTION, REPLY, deps);
+
+    expect(result).toEqual({ answered: ruled, reason, costUsd });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.model).toBe('fake/judge');
+    expect(calls[0]!.maxPrice).toEqual({ prompt: 0.2, completion: 1.0 });
+    const text = textOf(calls[0]!.messages);
+    expect(text).toContain(QUESTION);
+    expect(text).toContain(REPLY);
+  });
+
+  test('a reply in a ``` fence is read', async () => {
+    const { deps } = fake('```json\n{"answered": true, "reason": "It says how."}\n```');
+
+    expect(await answered(QUESTION, REPLY, deps)).toMatchObject({ answered: true, reason: 'It says how.' });
+  });
+
+  test.each([
+    ['prose instead of JSON', 'Yes, that answers it.'],
+    ['JSON cut short', '{"answered": true, "rea'],
+    ['answered as a word', JSON.stringify({ answered: 'yes', reason: 'It does.' })],
+    ['no answered', JSON.stringify({ reason: 'It does.' })],
+    ['no reason', JSON.stringify({ answered: true })],
+    ['a bare boolean', 'true'],
+  ])('a malformed reply throws: %s', async (_, content) => {
+    const { calls, deps } = fake(content);
+
+    await expect(answered(QUESTION, REPLY, deps)).rejects.toThrow();
+    expect(calls).toHaveLength(1);
   });
 });

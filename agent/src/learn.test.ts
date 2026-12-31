@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi 
 import { openBrowser } from './browser.ts';
 import { learn } from './learn.ts';
 import { loadMemory, saveMemory, type Memory } from './memory.ts';
+import { CALL_MODEL } from './models.ts';
 import type { Message, Tool, chat } from './openrouter.ts';
 
 // A scripted fake model drives the real browser over a made-up local site, Zorbdesk.
@@ -179,13 +180,36 @@ const down: Judge = () => {
   throw new Error('OpenRouter 500: judge upstream broke');
 };
 
-function script(turns: Turn[], costUsd = 0.001, { judge = (() => OK) as Judge, judgeCost = 0 } = {}) {
+// The try and self-check stage that learnCommand runs after learning. Its calls are told apart by what is in them and
+// kept out of the learner's. With nothing scripted its first call fails, and so the stage does.
+type Stage = {
+  tries?: Turn[]; // the trying model's turns, over all tasks in order
+  check?: (kind: 'questions' | 'answer' | 'grade', sent: Request) => string; // a throw is a failed call
+  tryCost?: number;
+  checkCost?: number;
+};
+
+function script(turns: Turn[], costUsd = 0.001, { judge = (() => OK) as Judge, judgeCost = 0, stage = {} as Stage } = {}) {
   const requests: Request[] = []; // the learner's
+  const tried: Request[] = []; // the trying model's
+  const checked: Request[] = []; // the self-check's questions, answers and gradings
   const judged: Request[] = [];
   const trace: Line[] = [];
   const fake: typeof chat = async (model, messages, maxPrice, tools = []) => {
     const sent = structuredClone({ model, messages, maxPrice, tools });
-    // judge() asks without tools; the learner always has them.
+    if (tools.some((t) => t.function.name === 'task_result')) {
+      tried.push(sent);
+      const turn = stage.tries?.[tried.length - 1];
+      if (!turn) throw new Error('test: no try turn scripted');
+      return { message: turn(sent.messages), costUsd: stage.tryCost ?? 0.001 };
+    }
+    // A note's judge and the self-check ask without tools; the learner always has them.
+    if (!tools.length && !asked(sent).startsWith('Note: ')) {
+      checked.push(sent);
+      if (!stage.check) throw new Error('test: no self-check scripted');
+      const kind = model === CALL_MODEL ? 'answer' : asked(sent).startsWith('Summary: ') ? 'questions' : 'grade';
+      return { message: { role: 'assistant', content: stage.check(kind, sent) }, costUsd: stage.checkCost ?? 0.001 };
+    }
     if (!tools.length) {
       judged.push(sent);
       const reply = judge(asked(sent), judged.length - 1);
@@ -198,7 +222,7 @@ function script(turns: Turn[], costUsd = 0.001, { judge = (() => OK) as Judge, j
     if (!turn) throw new Error('test: more model calls than the script has turns');
     return { message: turn(sent.messages), costUsd };
   };
-  return { fake, requests, judged, trace };
+  return { fake, requests, judged, tried, checked, trace };
 }
 
 // What the judge was given to check, without its standing prompt.
@@ -1019,7 +1043,8 @@ async function cli(args: string[], turns: Turn[], env: Record<string, string> = 
   const code = await new Promise<number | null>((resolve) => child.on('close', resolve));
   api.closeAllConnections();
   await new Promise((resolve) => api.close(resolve));
-  return { code, stdout, stderr, requests: model.requests, judged: model.judged };
+  const { requests, judged, tried, checked } = model;
+  return { code, stdout, stderr, requests, judged, tried, checked };
 }
 
 const memoryFile = (name: string, ext = 'json') => new URL(`${name}.${ext}`, DIR);
@@ -1889,5 +1914,362 @@ describe('a failed run (limit, model error) leaves one line per step: the CLI', 
     expectReason(result, 'Insufficient credits');
     const file = memoryFile(name, 'trace.jsonl');
     expect(existsSync(file) ? readFileSync(file, 'utf8') : '').toBe('');
+  });
+});
+
+// --- the resumed run: the self-check goes back for what it could not answer ---
+const ASKED = ['What does Zorbdesk cost each month?', 'Is there a phone app?'];
+const DONE_TITLE = 'File a grumble'; // tried
+const OLD_GAPS = ['not learned: Close an account'];
+
+// What the first run and the try left behind.
+const learned = (): Memory => {
+  const evidence = [{ url: at('/'), quote: QUOTE }];
+  return {
+    name: newName(),
+    url: at('/'),
+    learnedAt: '2026-12-24T09:00:00.000Z',
+    model: 'fake/model',
+    judge: 'anthropic/claude-haiku-5.5',
+    summary: 'A help desk for repair shops.',
+    facts: [{ topic: 'what it is', text: 'A help desk.', evidence, scope: 'page' }],
+    tasks: [
+      {
+        title: DONE_TITLE,
+        steps: ['Open the Gronk shelf', 'Press Blorp'],
+        evidence,
+        scope: 'page',
+        status: 'tried',
+        finalStep: 'click "Send grumble"',
+      },
+      { title: 'Invite a teammate', steps: ['Open the Crew drawer', 'Press Add'], evidence, scope: 'page', status: 'read' },
+      { title: 'Print a Wobble', steps: ['Open the Wobble', 'Press Print'], evidence, scope: 'page', status: 'read' },
+    ],
+    gaps: OLD_GAPS,
+  };
+};
+
+const resume = (model: ReturnType<typeof script>, memory: Memory, maxCost = 0.3) =>
+  learn(memory.name, memory.url, {
+    chat: model.fake,
+    browser,
+    model: 'fake/model',
+    trace: (line: Line) => void model.trace.push(line),
+    resume: { memory: structuredClone(memory), questions: ASKED, maxSteps: 20, maxCost },
+  });
+
+describe('a resumed run starts from the memory and reads for the unanswered questions', () => {
+  test('keeps the old notes and adds only the new ones that pass the quote and judge checks', async () => {
+    const old = learned();
+    const judge: Judge = (text) => (text.includes('Too wide') ? { ...OK, verdict: 'wider', reason: 'One plan only.' } : OK);
+    const model = script(
+      [
+        open('/pricing'),
+        fact('pricing', 'For three.', [QUILL]),
+        fact('phone app', 'There is one.', ['There is a phone app.']),
+        fact('any plan', 'Too wide.', [QUILL]),
+        task('Close a grumble', ['Open the Gronk shelf', 'Press Blorp'], [QUILL]),
+        finish(old.summary, ['Close a grumble']),
+      ],
+      0.001,
+      { judge },
+    );
+
+    const { memory } = await resume(model, old);
+
+    const priced = { url: at('/pricing'), quote: QUILL };
+    expect(memory.facts).toEqual([...old.facts, { topic: 'pricing', text: 'For three.', evidence: [priced], scope: 'page' }]);
+    expect(memory.tasks).toEqual([
+      ...old.tasks,
+      {
+        title: 'Close a grumble',
+        steps: ['Open the Gronk shelf', 'Press Blorp'],
+        evidence: [priced],
+        scope: 'page',
+        status: 'read',
+      },
+    ]);
+    expect([memory.name, memory.url, memory.summary]).toEqual([old.name, old.url, old.summary]);
+    expect(memory.gaps).toEqual(OLD_GAPS);
+    expect(lastResult(model, 3)).toContain(notOnAPage('There is a phone app.'));
+    expect(lastResult(model, 4)).toContain('refused: the note is wider: One plan only.');
+  });
+
+  test('the model is told the unanswered questions on every turn, the old notes and the 20 steps', async () => {
+    const old = learned();
+    const model = script([task('Close a grumble'), fact('more', 'A help desk.'), finish(old.summary, ['Close a grumble'])]);
+
+    await resume(model, old);
+
+    expect(model.requests).toHaveLength(3);
+    for (const request of model.requests) {
+      for (const question of ASKED) expect(everything(request.messages)).toContain(question);
+    }
+    const first = fromCode(model.requests[0]!.messages);
+    expect(first).toContain('A help desk.');
+    for (const t of old.tasks) expect(first).toContain(t.title);
+    expect(lastResult(model, 0)).toContain('Step 0 of 20 | $0.00 of $0.30');
+  });
+
+  test('at 20 steps without a finish it returns the old notes and the new ones', async () => {
+    const old = learned();
+    const model = script([
+      open('/pricing'),
+      fact('pricing', 'For three.', [QUILL]),
+      task('Close a grumble', ['Open the Gronk shelf', 'Press Blorp'], [QUILL]),
+      ...times(100, call('more')),
+    ]);
+
+    const result = await resume(model, old);
+
+    // 20 steps, and at most the one extra last turn that asks for a finish.
+    expect([20, 21]).toContain(model.requests.length);
+    expect(result.steps).toBe(model.requests.length);
+    expect(result.memory.facts.map((f) => f.topic)).toEqual(['what it is', 'pricing']);
+    expect(result.memory.tasks.map((t) => t.title)).toEqual([...old.tasks.map((t) => t.title), 'Close a grumble']);
+    expect(result.memory.tasks[0]).toEqual(old.tasks[0]);
+    expect(result.memory.gaps).toEqual(OLD_GAPS);
+  });
+
+  test('at its own money limit it returns what is saved', async () => {
+    const old = learned();
+    const model = script([task('Close a grumble'), ...times(100, call('more'))], 0.02);
+
+    const result = await resume(model, old, 0.05);
+
+    // The third turn passes $0.05; at most one last turn follows.
+    expect([3, 4]).toContain(model.requests.length);
+    expect(result.costUsd).toBeCloseTo(model.requests.length * 0.02, 10);
+    expect(result.memory.facts).toEqual(old.facts);
+    expect(result.memory.tasks.map((t) => t.title)).toEqual([...old.tasks.map((t) => t.title), 'Close a grumble']);
+  });
+
+  test("a 'tried' task cannot be replaced or forgotten, while a 'read' one can", async () => {
+    const old = learned();
+    const model = script([
+      open('/help/grumbles'),
+      task(DONE_TITLE, ['Open the Gronk shelf', 'Press Delete'], [BLORP]),
+      call('forget', { title: DONE_TITLE }),
+      task('Invite a teammate', ['Open the Gronk shelf', 'Press Blorp'], [BLORP]),
+      call('forget', { title: 'Print a Wobble' }),
+      fact('filing', 'Press Blorp files one.', [BLORP]),
+      finish(old.summary, ['Invite a teammate']),
+    ]);
+
+    const { memory } = await resume(model, old);
+
+    expect(memory.tasks).toEqual([
+      old.tasks[0],
+      {
+        title: 'Invite a teammate',
+        steps: ['Open the Gronk shelf', 'Press Blorp'],
+        evidence: [{ url: at('/help/grumbles'), quote: BLORP }],
+        scope: 'page',
+        status: 'read',
+      },
+    ]);
+    for (const i of [2, 3]) {
+      expect(lastResult(model, i)).toMatch(/refused/);
+      expect(lastResult(model, i)).toMatch(/tried/);
+    }
+  });
+});
+
+// --- after learning: learnCommand tries the tasks in the browser and checks itself ---
+PAGES['/new'] = `<h1>New grumble</h1><p>Start it on the New grumble page.</p>
+  <p>Type your grumble into the Grumble text box.</p><input aria-label="Grumble text">
+  <button onclick="fetch('/clicked?b=send')">Send grumble</button>`;
+const START = 'Start it on the New grumble page.';
+const TYPE_IT = 'Type your grumble into the Grumble text box.';
+const TRIED_STEPS = ['Open the New grumble page', 'Type the grumble into Grumble text'];
+
+const refOf = (messages: Message[], label: string): string =>
+  JSON.parse((click(label)(messages) as any).tool_calls[0].function.arguments).ref;
+// The try's first two turns are its actions 1 and 2.
+const triedIt: Turn = (messages) =>
+  call('task_result', {
+    worked: true,
+    steps: [
+      { text: TRIED_STEPS[0]!, action: 1, quote: START },
+      { text: TRIED_STEPS[1]!, action: 2, quote: TYPE_IT },
+    ],
+    stopped_before: refOf(messages, 'button "Send grumble"'),
+  })(messages);
+const gaveUp = call('task_result', { worked: false, steps: [], stopped_before: null });
+
+const PHONE_APP = 'Is there a phone app?';
+const QUILL_FOR = 'Who is the Quill plan for?';
+const TWELVE = [QUILL_FOR, PHONE_APP, ...Array.from({ length: 10 }, (_, i) => `What is on shelf ${i}?`)];
+// 12 questions; `reply` answers from the memory, which is in the system prompt; the judge passes every reply.
+const selfCheckBy =
+  (reply: (question: string, system: string) => string = () => 'Yes.'): NonNullable<Stage['check']> =>
+  (kind, sent) => {
+    if (kind === 'questions') return JSON.stringify({ questions: TWELVE });
+    if (kind === 'grade') return JSON.stringify({ answered: true, reason: 'fake' });
+    return reply(String(sent.messages.at(-1)!.content), String(sent.messages[0]!.content));
+  };
+
+// A task as learning saves it. Built when used, once the site has its port.
+const asRead = (title: string) => ({
+  title,
+  steps: ['Open the Gronk shelf', 'Press Blorp'],
+  evidence: [{ url: at('/'), quote: QUOTE }],
+  scope: 'page' as const,
+  status: 'read' as const,
+});
+
+// The memory is the one learning saved: nothing tried, no gaps.
+const expectLearnedOnly = (name: string, titles = [DONE_TITLE]) => {
+  const memory = loadMemory(name);
+  expect(memory.summary).toBe('A help desk for repair shops.');
+  expect(memory.tasks).toEqual(titles.map(asRead));
+  expect(memory.gaps).toEqual([]);
+};
+
+describe('a successful run saves tried statuses, finalStep and gaps, and the backup is still the pre-run file', () => {
+  test('each task is tried, the self-check reads once more, and the output says what is tried, read and missing', async () => {
+    const old = seed();
+    const INVITE = 'Invite a teammate';
+    const priced = 'The Quill plan is for three people.';
+
+    const result = await cli(
+      [old.name, at('/')],
+      [
+        ...NOTES,
+        task(INVITE),
+        finish('A help desk for repair shops.', [DONE_TITLE, INVITE]),
+        // The one more read, for what the memory could not answer.
+        open('/pricing'),
+        fact('pricing', priced, [QUILL]),
+        finish(),
+      ],
+      {},
+      {
+        stage: {
+          tries: [open('/new'), typeInto('textbox "Grumble text"', 'The shelf wobbles'), triedIt, gaveUp],
+          check: selfCheckBy((question, system) => {
+            const known = question === QUILL_FOR ? system.includes(priced) : question !== PHONE_APP;
+            return known ? 'Yes.' : "I haven't learned that yet.";
+          }),
+        },
+      },
+    );
+
+    expect(result.stderr).toBe('');
+    expect(result.code).toBe(0);
+    const memory = loadMemory(old.name);
+    expect(memory.tasks).toEqual([
+      {
+        title: DONE_TITLE,
+        steps: TRIED_STEPS,
+        evidence: [
+          { url: at('/new'), quote: START },
+          { url: at('/new'), quote: TYPE_IT },
+        ],
+        scope: 'page',
+        status: 'tried',
+        finalStep: 'click "Send grumble"',
+      },
+      asRead(INVITE),
+    ]);
+    expect(memory.facts.map((f) => f.topic)).toEqual(['what it is', 'pricing']);
+    expect(memory.gaps).toEqual([PHONE_APP]);
+    expect(read(old.name, 'prev.json')).toBe(old.current);
+    expect(hits).not.toContain('/clicked?b=send');
+    for (const question of [QUILL_FOR, PHONE_APP]) expect(everything(result.requests[4]!.messages)).toContain(question);
+    // 7 learner turns at $0.0123, then 4 try turns and 29 self-check calls at $0.001.
+    expect(result.stdout).toContain('$0.1191');
+    const about = (title: string) => result.stdout.split(/[\n;,|]/).filter((part) => part.includes(title));
+    expect(about(DONE_TITLE).join('\n')).toMatch(/\btried\b/i);
+    expect(about(INVITE).join('\n')).toMatch(/\bread\b/i);
+    expect(about(INVITE).join('\n')).not.toMatch(/\btried\b/i);
+    expect(result.stdout).toContain(PHONE_APP);
+    expect(toolsOf(traceFile(old.name))).toEqual([
+      ...['save_fact', 'save_task', 'save_task', 'finish'],
+      ...['open', 'type', 'task_result', 'task_result'],
+      ...['open', 'save_fact', 'finish'],
+    ]);
+  });
+});
+
+describe('a try or self-check that throws keeps the S0 memory and the output says so', () => {
+  const noCredit: Turn = () => {
+    throw new Error('Insufficient credits');
+  };
+
+  test.each<[string, Stage, string]>([
+    // 3 learner turns at $0.0123, and each stage call that was paid for before the failure at $0.001.
+    ['the try', { tries: [call('more'), noCredit] }, '$0.0379'],
+    [
+      'the self-check',
+      {
+        tries: [gaveUp],
+        check: selfCheckBy(() => {
+          throw new Error('Insufficient credits');
+        }),
+      },
+      '$0.0389',
+    ],
+  ])('%s: exit 0, the reason and the cost with the stage are printed', async (_, stage, cost) => {
+    const old = seed();
+
+    const result = await cli([old.name, at('/')], GOOD(), {}, { stage });
+
+    expect(result.code).toBe(0);
+    expect(result.stdout + result.stderr).toContain('Insufficient credits');
+    expect(result.stdout).toContain(cost);
+    expectLearnedOnly(old.name);
+    expect(read(old.name, 'prev.json')).toBe(old.current);
+  });
+});
+
+describe('at most 6 tasks are tried and the stage stops at its money limit', () => {
+  const EIGHT = [...FOUR, 'Rename a crew', 'Move a grumble', 'Find a Wobble', 'Share a shelf'];
+
+  test('of 8 learned tasks 6 are tried, and the self-check still runs', async () => {
+    const name = newName();
+
+    const result = await cli([name, at('/')], learnTasks(EIGHT), {}, {
+      stage: { tries: times(8, gaveUp), check: selfCheckBy() },
+    });
+
+    expect(result.code).toBe(0);
+    const asked = result.tried.map((r) => /^Task: (.*)$/m.exec(fromCode(r.messages))![1]!);
+    expect(asked).toHaveLength(6);
+    expect(new Set(asked).size).toBe(6);
+    for (const title of asked) expect(EIGHT).toContain(title);
+    expect(result.checked).toHaveLength(25); // the questions, 12 answers and 12 gradings
+    expect(loadMemory(name).tasks.map((t) => [t.title, t.status])).toEqual(EIGHT.map((title) => [title, 'read']));
+  });
+
+  test('once the tries have cost $0.50, no further task is tried and nothing else is asked', async () => {
+    const name = newName();
+    const titles = FOUR.slice(0, 3);
+
+    const result = await cli([name, at('/')], learnTasks(titles), {}, {
+      stage: { tries: times(3, gaveUp), tryCost: 0.3, check: selfCheckBy() },
+    });
+
+    expect(result.code).toBe(0);
+    expect(result.tried).toHaveLength(2);
+    expect(result.checked).toEqual([]);
+    expect(result.stdout + result.stderr).toMatch(/limit|money|\$0\.50/i);
+    expect(result.stdout).toContain('$0.6615'); // 5 learner turns at $0.0123 and 2 tries at $0.30
+    expect(loadMemory(name).tasks.map((t) => [t.title, t.status])).toEqual(titles.map((title) => [title, 'read']));
+  });
+
+  test("the self-check's questions, answers and gradings count, and unasked questions are not gaps", async () => {
+    const old = seed();
+
+    const result = await cli([old.name, at('/')], GOOD(), {}, {
+      stage: { tries: [gaveUp], tryCost: 0, check: selfCheckBy(), checkCost: 0.11 },
+    });
+
+    expect(result.code).toBe(0);
+    expect(result.checked).toHaveLength(5); // $0.55, the first total over $0.50
+    expect(result.stdout + result.stderr).toMatch(/limit|money|\$0\.50/i);
+    expect(result.stdout).toContain('$0.5869');
+    expectLearnedOnly(old.name);
+    expect(read(old.name, 'prev.json')).toBe(old.current);
   });
 });

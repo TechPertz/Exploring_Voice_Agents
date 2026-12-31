@@ -2,7 +2,7 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, rena
 import { z } from 'zod';
 
 const note = {
-  evidence: z.array(z.object({ url: z.string(), quote: z.string() })).min(1).max(3),
+  evidence: z.array(z.object({ url: z.string(), quote: z.string() })).min(1).max(12), // a tried task has one per step; the quote check holds a saved note to 3
   scope: z.enum(['page', 'kind of page', 'product']),
 };
 
