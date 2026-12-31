@@ -1,11 +1,17 @@
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync, readdirSync, rmdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterAll, afterEach, describe, expect, test, vi } from 'vitest';
 import { type JobContext, Tagger, initializeLogger, llm, voice } from '@livekit/agents';
 import { type Memory, renderMemory, saveMemory } from './memory.ts';
-import { CALL_MODEL, FALLBACK_MODEL } from './models.ts';
+import { CALL_MAX_PRICE, CALL_MODEL, FALLBACK_MODEL } from './models.ts';
 import { instructions } from './prompt.ts';
+
+// What these tests spend is made up: it goes to a throwaway ledger, never the real one, and never runs out.
+process.env.SPEND_LEDGER = join(tmpdir(), `zz-spend-prompt-${process.pid}.jsonl`);
+process.env.SPEND_CAP_USD = '1000';
 
 // The real session would dial LiveKit; this one records what the call was started with. The Agent is the real one.
 const sessions = vi.hoisted(
@@ -346,5 +352,61 @@ describe('the call is recorded by an explicit choice in the code', () => {
     saveMemory(memory(name));
 
     expect((await startCall({ enableRecording })).record).toBe(true);
+  });
+});
+
+describe('a finished call is counted in the spend ledger', () => {
+  initializeLogger({ pretty: false, level: 'silent' });
+
+  const ledger = join(tmpdir(), `zz-spend-call-${process.pid}.jsonl`);
+  afterEach(() => rmSync(ledger, { force: true }));
+  const logged = () =>
+    existsSync(ledger) ? readFileSync(ledger, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+
+  // The session's usage totals, one entry per model, in the SDK's shape.
+  const spoke = (model: string, inputTokens: number, outputTokens: number) => ({
+    type: 'llm_usage' as const,
+    provider: 'openrouter.ai',
+    model,
+    inputTokens,
+    inputCachedTokens: 0,
+    inputAudioTokens: 0,
+    inputCachedAudioTokens: 0,
+    inputTextTokens: 0,
+    inputCachedTextTokens: 0,
+    inputImageTokens: 0,
+    inputCachedImageTokens: 0,
+    outputTokens,
+    outputAudioTokens: 0,
+    outputTextTokens: 0,
+    sessionDurationMs: 0,
+  });
+  const deepgram = [
+    { type: 'stt_usage', provider: 'Deepgram', model: 'nova-3', inputTokens: 0, outputTokens: 0, audioDurationMs: 60_000 },
+    { type: 'tts_usage', provider: 'Deepgram', model: 'aura-2-andromeda-en', inputTokens: 0, outputTokens: 0, charactersCount: 900, audioDurationMs: 30_000 },
+  ];
+
+  test("one line with the OpenRouter cost of the call's last usage totals, at the ceiling price", async () => {
+    const name = newName();
+    env(name);
+    vi.stubEnv('SPEND_LEDGER', ledger);
+    saveMemory(memory(name));
+    const { default: agent } = await import('./main.ts');
+    const ctx = { room: { name: 'test-room' }, tagger: new Tagger(), shutdown() {}, async connect() {} };
+    await agent.entry(ctx as unknown as JobContext);
+    const session = sessions.at(-1) as unknown as EventEmitter;
+    const usage = (modelUsage: object[]) =>
+      session.emit(voice.AgentSessionEventTypes.SessionUsageUpdated, { usage: { modelUsage } });
+
+    usage([spoke(CALL_MODEL, 100_000, 5_000)]); // running totals: only the last ones are the call's
+    usage([spoke(CALL_MODEL, 200_000, 10_000), spoke(FALLBACK_MODEL, 50_000, 1_000), ...deepgram]);
+    expect(logged()).toEqual([]);
+    session.emit(voice.AgentSessionEventTypes.Close, { reason: 'participant_disconnected', error: null });
+
+    // The SDK's usage has tokens and no cost, so the call is priced at the ceiling, as chat() does without one.
+    const costUsd = (250_000 * CALL_MAX_PRICE.prompt + 11_000 * CALL_MAX_PRICE.completion) / 1e6;
+    expect(logged()).toEqual([
+      { at: expect.any(String), script: expect.any(String), model: expect.any(String), costUsd: expect.closeTo(costUsd, 10) },
+    ]);
   });
 });

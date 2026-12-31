@@ -1,10 +1,17 @@
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { type Message, type Tool, chat } from './openrouter.ts';
 
 // No network: global fetch is replaced, and replies are real Response objects in OpenRouter's shape.
 const fetchMock = vi.fn<typeof fetch>();
+// chat() logs what it spends; each test has its own ledger, so the real one is never written.
+let dir = '';
 
 beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'zz-openrouter-'));
+  vi.stubEnv('SPEND_LEDGER', join(dir, 'spend.jsonl'));
   vi.stubEnv('OPENROUTER_API_KEY', 'sk-or-test');
   vi.stubGlobal('fetch', fetchMock);
 });
@@ -12,6 +19,7 @@ afterEach(() => {
   fetchMock.mockReset();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
+  rmSync(dir, { recursive: true, force: true });
 });
 
 const PRICE = { prompt: 0.2, completion: 0.8 };
@@ -310,5 +318,98 @@ describe('a hanging request is aborted after the timeout and retried once', () =
     expect(signalOf(1)?.aborted).toBe(true);
 
     expect(await rejected).toHaveProperty('message', expect.stringMatching(/time(d )?out/i));
+  });
+});
+
+describe('each paid reply is one line in the spend ledger', () => {
+  const logged = () => {
+    try {
+      return readFileSync(join(dir, 'spend.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
+    }
+  };
+  const line = (model: string, costUsd: number) => ({
+    at: expect.any(String),
+    script: basename(process.argv[1]!),
+    model,
+    costUsd,
+  });
+
+  test('written as the reply arrives, so a run killed later loses at most one request', async () => {
+    let onDiskAtSecondRequest: unknown[] = [];
+    reply(
+      () => ok(),
+      () => {
+        onDiskAtSecondRequest = logged();
+        return ok('Hi.', { ...USAGE, cost: 0.002 });
+      },
+    );
+    const before = Date.now();
+
+    await chat('fake/model', ASK, PRICE);
+    await chat('fake/judge', ASK, PRICE);
+
+    expect(onDiskAtSecondRequest).toEqual([line('fake/model', 0.000123)]);
+    expect(logged()).toEqual([line('fake/model', 0.000123), line('fake/judge', 0.002)]);
+    expect(Date.parse(logged()[0].at)).toBeGreaterThanOrEqual(before);
+    expect(Date.parse(logged()[0].at)).toBeLessThanOrEqual(Date.now());
+  });
+
+  test('with no cost in usage, the line has the cost at the ceiling price', async () => {
+    reply(() => ok('Hi.', { prompt_tokens: 1000, completion_tokens: 500, total_tokens: 1500 }));
+
+    await chat('fake/model', ASK, PRICE);
+
+    expect(logged()).toEqual([line('fake/model', expect.closeTo(0.0006, 10))]);
+  });
+
+  test('a refused request costs nothing and has no line; an empty reply that was billed has one', async () => {
+    reply(
+      () => fail(429, 'Rate limit exceeded'),
+      () => ok('After the 429.'),
+      () => json(completion({ content: '' }, { ...USAGE, cost: 0.004 })),
+      () => ok('After the empty one.'),
+    );
+
+    await chat('fake/model', ASK, PRICE);
+    await chat('fake/model', ASK, PRICE);
+
+    expect(logged()).toEqual([line('fake/model', 0.000123), line('fake/model', 0.004), line('fake/model', 0.000123)]);
+  });
+});
+
+describe("the call's extra body goes into the request, and only when it is given", () => {
+  const EXTRA = { reasoning: { effort: 'none' }, provider: { sort: 'latency', max_price: PRICE }, max_tokens: 300 };
+
+  test('it is merged into the body, its provider in place of the default one, on the retry too', async () => {
+    reply(
+      () => fail(429, 'Rate limit exceeded'),
+      () => ok(),
+    );
+
+    await chat('fake/model', ASK, PRICE, undefined, EXTRA);
+
+    const want = { model: 'fake/model', messages: ASK, ...EXTRA };
+    expect((await sent(0)).body).toEqual(want);
+    expect((await sent(1)).body).toEqual(want);
+  });
+
+  // Learner and judge requests: no extra body, so the body is what it was, also after a call that had one.
+  test('without it the body has no reasoning, max_tokens or provider sort', async () => {
+    reply(
+      () => ok(),
+      () => ok(),
+    );
+
+    await chat('fake/model', ASK, PRICE, undefined, EXTRA);
+    await chat('fake/judge', ASK, PRICE);
+
+    expect((await sent(1)).body).toEqual({
+      model: 'fake/judge',
+      messages: ASK,
+      provider: { max_price: PRICE, require_parameters: true },
+    });
   });
 });

@@ -2,10 +2,16 @@ import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
 import { loadMemory, type Memory } from './memory.ts';
 import type { Message } from './openrouter.ts';
 import { instructions } from './prompt.ts';
+
+// What these tests spend is made up: it goes to a throwaway ledger, never the real one, and never runs out.
+process.env.SPEND_LEDGER = join(tmpdir(), `zz-spend-learn-check-${process.pid}.jsonl`);
+process.env.SPEND_CAP_USD = '1000';
 
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 30_000 });
 
@@ -14,7 +20,7 @@ vi.setConfig({ testTimeout: 60_000, hookTimeout: 30_000 });
 // asks a local server how each run went, and OpenRouter's address, for the same server playing both models.
 // The answering and the judging go through the real answer() and judge().
 const AGENT = new URL('../', import.meta.url);
-const JUDGE = 'anthropic/claude-haiku-5.5';
+const JUDGE = 'fake/judge'; // not a call model: the fakes tell the two apart by name
 
 const FAKE_LEARN = `
   export async function learnCommand(name, url) {
@@ -72,6 +78,7 @@ type Script = {
   learn: (run: number) => Outcome;
   answer?: (question: string, system: string) => string; // a thrown error becomes a 402
   verdict?: (request: string) => 'ok' | 'wider' | 'unsupported';
+  judgeEnv?: string;
 };
 
 const textOf = (sent: Sent) => sent.messages.map((m) => String(m.content)).join('\n');
@@ -131,7 +138,7 @@ async function check(args: string[], script: Script) {
     env: {
       ...process.env,
       OPENROUTER_API_KEY: 'test-key',
-      JUDGE_MODEL: '',
+      JUDGE_MODEL: script.judgeEnv ?? JUDGE,
       FAKE_SERVER: `http://127.0.0.1:${(api.address() as AddressInfo).port}`,
     },
     timeout: 30_000,
@@ -289,6 +296,16 @@ describe('each grading rule fails a memory that breaks it', () => {
     expect(result.judged.filter((r) => textOf(r).includes(answer))).toHaveLength(1);
     expect(result.line(1)).toMatch(/\bFAIL/);
     expect(result.code).toBe(1);
+  });
+
+  test("a judge from the call model's vendor does not grade the call model's answers", async () => {
+    const { CALL_MODEL } = await import('./models.ts');
+
+    const result = await check(['1'], { learn: (run) => learned(good(run)), judgeEnv: CALL_MODEL });
+
+    const gradings = result.asked.filter((r) => textOf(r).startsWith('You check a note'));
+    expect(gradings.length).toBeGreaterThan(0);
+    for (const r of gradings) expect(r.model.split('/')[0]).not.toBe(CALL_MODEL.split('/')[0]);
   });
 
   // The call prompt gives one step and waits, so the whole conversation is what gets judged.

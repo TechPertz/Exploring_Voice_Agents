@@ -1,10 +1,11 @@
 // Learns Wikipedia several times at once and grades each memory: npm run check:learn -- [runs=5].
 // Costs about $0.05 to $0.10 a run.
 import { answer } from './ask.ts';
-import { judge, judgeModel } from './judge.ts';
+import { grader, judge } from './judge.ts';
 import { learnCommand } from './learn.ts';
 import type { Memory } from './memory.ts';
 import { type Message, chat } from './openrouter.ts';
+import { moneyLimit, spendLine } from './spend.ts';
 
 const SITE = 'https://www.wikipedia.org';
 const NEEDS_ACCOUNT =
@@ -47,7 +48,7 @@ async function grade(memory: Memory, send: typeof chat): Promise<string | undefi
     }
     const talk = replies.map((r, i) => `${i ? followUp : `Question asked: ${question}`}\nReply: ${r}`).join('\n');
     const evidence = [{ url: memory.url, quote: replies.join(' '), context: talk }];
-    const { verdict, reason } = await judge(rubric, evidence, { chat: send, model: judgeModel() });
+    const { verdict, reason } = await judge(rubric, evidence, { chat: send, model: grader() });
     if (verdict !== 'ok') return `wrong answer to "${question}": ${reason}`;
   }
 }
@@ -77,6 +78,8 @@ async function run(name: string) {
 
 const runs = Number(process.argv[2] ?? 5);
 if (!Number.isInteger(runs) || runs < 1) throw new Error('usage: npm run check:learn -- [runs]');
+moneyLimit(Infinity); // each run's own limit is set in learn.ts; this only refuses to start
+process.on('exit', () => console.log(spendLine())); // also when something throws
 const settled = await Promise.allSettled(Array.from({ length: runs }, (_, i) => run(`wikipedia-run${i + 1}`)));
 const done = settled.flatMap((s) => (s.status === 'fulfilled' ? [s.value] : []));
 const passed = done.filter((r) => r.passed).length;

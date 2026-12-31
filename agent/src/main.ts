@@ -1,6 +1,6 @@
-import { type JobContext, ServerOptions, cli, defineAgent, inference, llm, log, voice } from '@livekit/agents';
+import { type JobContext, type JobProcess, ServerOptions, cli, defineAgent, inference, log, voice } from '@livekit/agents';
 import * as deepgram from '@livekit/agents-plugin-deepgram';
-import { callLlm } from './call-llm.ts';
+import { callChain } from './call-llm.ts';
 import { guardCall } from './guards.ts';
 import { loadMemory } from './memory.ts';
 import { CALL_MODEL, FALLBACK_MODEL } from './models.ts';
@@ -16,15 +16,23 @@ function productMemory() {
 }
 
 export default defineAgent({
+  // Loaded before a call arrives. The turn detector cannot be built here: without a job it has no inference executor
+  // and would call every pause the end of the turn. The SDK already preloads its weights in the inference process.
+  prewarm: (proc: JobProcess) => {
+    proc.userData.vad = new inference.VAD({ model: 'silero' });
+  },
   entry: async (ctx: JobContext) => {
     const memory = productMemory(); // loaded per call, so a relearn reaches the next one
+    const room = ctx.job?.room?.name; // ctx.room.name is empty until connect()
     const session = new voice.AgentSession({
       // Nothing here runs on LiveKit inference: Deepgram and OpenRouter use our own keys, turn detection runs in this process.
       stt: new deepgram.STT({ model: 'nova-3' }),
       // Cross-provider models so one vendor's outage doesn't silence the call.
-      llm: new llm.FallbackAdapter({ llms: [callLlm(CALL_MODEL), callLlm(FALLBACK_MODEL)] }),
+      llm: callChain([CALL_MODEL, FALLBACK_MODEL], room),
       tts: new deepgram.TTS({ model: 'aura-2-andromeda-en' }),
+      vad: ctx.proc?.userData.vad as inference.VAD | undefined, // from prewarm; unset, the SDK makes the same one
       turnHandling: {
+        preemptiveGeneration: { enabled: true, preemptiveTts: true }, // reply and speech start before the turn is confirmed
         turnDetection: new inference.TurnDetector({ version: 'v1-mini' }), // unset, it can be the cloud model
         interruption: { mode: 'vad' }, // unset, it can be LiveKit's cloud 'adaptive'
       },
@@ -52,5 +60,6 @@ if (process.argv[1] === import.meta.filename) {
   for (const name of ['DEEPGRAM_API_KEY', 'OPENROUTER_API_KEY']) {
     if (!process.env[name]) throw new Error(`missing env ${name}; set it in .env.local`);
   }
-  cli.runApp(new ServerOptions({ agent: import.meta.filename }));
+  // With AGENT_NAME the worker takes only jobs dispatched to that name; without it, dispatch is automatic.
+  cli.runApp(new ServerOptions({ agent: import.meta.filename, agentName: process.env.AGENT_NAME }));
 }

@@ -5,6 +5,7 @@ import { judgeModel } from './judge.ts';
 import { type Memory, backupMemory, hasMemory, loadMemory, oldTaskCount, openTrace, saveMemory } from './memory.ts';
 import { type Message, type Tool, chat } from './openrouter.ts';
 import { selfCheck } from './self-check.ts';
+import { moneyLimit, spendLine } from './spend.ts';
 import { tryTask } from './try.ts';
 
 const MAX_STEPS = 80;
@@ -82,7 +83,7 @@ export async function learn(
 ): Promise<{ memory: Memory; costUsd: number; steps: number; pages: number }> {
   const { browser, model, resume } = deps;
   const maxSteps = resume?.maxSteps ?? MAX_STEPS;
-  const maxCost = resume?.maxCost ?? MAX_COST;
+  const maxCost = resume?.maxCost ?? moneyLimit(MAX_COST);
   let facts: Memory['facts'] = resume?.memory.facts ?? [];
   let tasks: Memory['tasks'] = resume?.memory.tasks ?? [];
   const log: string[] = [];
@@ -311,11 +312,12 @@ async function prove(
 ) {
   const { model, trace } = deps;
   const judge = judgeModel();
+  const maxCost = moneyLimit(MAX_COST);
   const started = Date.now();
   const timeLeft = () => MAX_MS - (Date.now() - started);
   let spent = 0;
   const capped: typeof chat = async (...args) => {
-    if (spent >= MAX_COST) throw new Error(`the $${MAX_COST.toFixed(2)} money limit is reached`);
+    if (spent >= maxCost) throw new Error(`the $${maxCost.toFixed(2)} money limit is reached`);
     if (timeLeft() <= 0) throw new Error(`the ${MAX_MS / 60_000} minute time limit is reached`);
     const reply = await deps.chat(...args);
     spent += reply.costUsd;
@@ -326,7 +328,7 @@ async function prove(
   for (const [i, task] of tasks.slice(0, MAX_TRIES).entries()) {
     const browser = await openBrowser(memory.url);
     try {
-      const limits = { url: memory.url, maxCost: MAX_COST - spent, maxMs: timeLeft() };
+      const limits = { url: memory.url, maxCost: maxCost - spent, maxMs: timeLeft() };
       tasks[i] = (await tryTask(task, { chat: capped, browser, model, judge, trace, ...limits })).task;
     } finally {
       await browser.close();
@@ -335,7 +337,7 @@ async function prove(
   }
 
   const read = async (current: Memory, questions: string[]) => {
-    const resume = { memory: current, questions, maxSteps: 20, maxCost: MAX_COST - spent };
+    const resume = { memory: current, questions, maxSteps: 20, maxCost: maxCost - spent };
     const next = (await learn(current.name, current.url, { ...deps, chat: capped, resume })).memory;
     saveMemory(next);
     return next;
@@ -395,10 +397,15 @@ export async function learnCommand(name: string, url: string) {
 
 async function main(name?: string, url?: string) {
   if (!name || !url || !URL.canParse(url)) throw new Error('usage: npm run learn -- <name> <url>');
-  const { memory, costUsd, steps, pages } = await learnCommand(name, url);
-  console.log(`cost: $${costUsd.toFixed(4)}\nsteps: ${steps}\npages: ${pages}`);
-  console.log(`tasks: ${memory.tasks.map((t) => `${t.title} (${t.status})`).join('; ')}`);
-  console.log(`gaps: ${memory.gaps.join('; ') || 'none'}\nfile: agent/memory/${name}.json`);
+  moneyLimit(MAX_COST); // refuses before a page is opened
+  try {
+    const { memory, costUsd, steps, pages } = await learnCommand(name, url);
+    console.log(`cost: $${costUsd.toFixed(4)}\nsteps: ${steps}\npages: ${pages}`);
+    console.log(`tasks: ${memory.tasks.map((t) => `${t.title} (${t.status})`).join('; ')}`);
+    console.log(`gaps: ${memory.gaps.join('; ') || 'none'}\nfile: agent/memory/${name}.json`);
+  } finally {
+    console.log(spendLine());
+  }
 }
 
 if (process.argv[1] === import.meta.filename) {

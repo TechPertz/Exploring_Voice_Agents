@@ -161,6 +161,19 @@ describe('unanswered answers each question from memory and has the judge model g
     }
   });
 
+  test("a judge from the call model's vendor does not grade the call model's answers", async () => {
+    const { unanswered } = await load();
+    const { calls, chat } = fake((sent) => ({
+      content: textOf(sent.messages).startsWith(instructions(MEMORY)) ? REPLIES[COST]! : grade(true),
+      costUsd: 0,
+    }));
+
+    await unanswered(MEMORY, [COST], { chat, judge: CALL_MODEL });
+
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.model.split('/')[0]).not.toBe(CALL_MODEL.split('/')[0]);
+  });
+
   test('the questions the judge rules unanswered are returned in the order asked', async () => {
     const { unanswered } = await load();
     const { deps } = models((q) => grade(q === GRUMBLE));

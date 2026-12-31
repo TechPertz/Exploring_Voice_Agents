@@ -1,0 +1,235 @@
+{
+  "name": "wikipedia-run4",
+  "url": "https://www.wikipedia.org",
+  "learnedAt": "2026-12-24T07:28:28.083Z",
+  "model": "deepseek/deepseek-v4.1-flash-1214",
+  "judge": "anthropic/claude-haiku-5.5",
+  "summary": "Wikipedia (wikipedia.org) is a free, volunteer-written online encyclopedia reachable from a language portal: the front page lists \"Top languages\" with article counts (~70 languages in the search-language list, English 7,275,000+ articles) and offers a \"Search Wikipedia\" box plus a \"Read Wikipedia in your language\" button. Each language edition (e.g. English en.wikipedia.org) has articles marked \"From Wikipedia, the free encyclopedia\" with hatnotes, a Contents sidebar and an Appearance panel; every article has an \"Article\"/\"Talk\" tab pair, so readers can discuss improvements. Anyone can change pages: \"Edit source\" opens the wikitext editor with Bold/Italic/Link/Reference/Cite tools, an \"Edit summary (Briefly describe your changes)\" field, \"Show preview\", \"Show changes\", and \"Publish changes\" (agreeing to the Terms of Use and releasing text under CC BY-SA 4.0/GFDL). Logged-out editors get a \"temporary account\" that \"will expire within 90 days\"; creating an account or logging in instead gives a username and notifications. It is for general readers, students, and anyone who wants to edit, discuss, or look after articles; the Wikipedia:Sandbox is the communal page for test edits. Notes are limited to what the pages read show — the sign-up/log-in pages themselves were never opened, so no steps for the account forms are recorded.",
+  "facts": [
+    {
+      "topic": "Wikipedia portal (wikipedia.org) — front door",
+      "text": "wikipedia.org is the entry portal to Wikipedia, not an encyclopedia article. It offers a \"Top languages\" list of ten links, each showing a language and its article count (e.g. English 7,275,000+ articles, 日本語 1,532,000+ 記事, Deutsch 3.171.000+ Artikel), plus a button \"Read Wikipedia in your language\" that opens the full language list (the whole list appears as a dropdown of about 70 languages, English selected by default). Above the language list is a search box labelled \"Search Wikipedia\" with a language combobox and a \"Search\" button; typing there showed live suggestions for the typed word, each with a short description (e.g. Coffee — \"Brewed beverage\"; Coffeehouse — \"Establishment that serves coffee\").",
+      "evidence": [
+        {
+          "url": "https://www.wikipedia.org/",
+          "quote": "Read Wikipedia in your language"
+        },
+        {
+          "url": "https://www.wikipedia.org/",
+          "quote": "English 7,275,000+ articles"
+        },
+        {
+          "url": "https://www.wikipedia.org/",
+          "quote": "Establishment that serves coffee"
+        }
+      ],
+      "scope": "page"
+    },
+    {
+      "topic": "The \"Coffee\" article page: header line, hatnote and sidebar toggles",
+      "text": "The page en.wikipedia.org/wiki/Coffee is an article page: it shows the line \"From Wikipedia, the free encyclopedia\" and a hatnote \"This article is about the beverage. For other uses, see\" pointing to a Coffee (disambiguation) page. The left sidebar has a \"Contents\" heading with a \"Hide Contents\" control and an \"Appearance\" panel with a \"Hide Appearance\" control.",
+      "evidence": [
+        {
+          "url": "https://en.wikipedia.org/wiki/Coffee",
+          "quote": "From Wikipedia, the free encyclopedia"
+        },
+        {
+          "url": "https://en.wikipedia.org/wiki/Coffee",
+          "quote": "This article is about the beverage. For other uses, see"
+        },
+        {
+          "url": "https://en.wikipedia.org/wiki/Coffee",
+          "quote": "Hide Contents"
+        }
+      ],
+      "scope": "page"
+    },
+    {
+      "topic": "Talk page (Talk:Coffee) — discussing improvements to an article",
+      "text": "The \"Talk\" tab of the Coffee article opens https://en.wikipedia.org/wiki/Talk:Coffee, headed \"Talk: Coffee\". A box explains: \"This is the talk page for discussing improvements to the Coffee article. This is not a forum for general discussion of the subject of the article.\" It lists tips: \"Add new text under old text.\", \"New to Wikipedia? Welcome!\", links \"Learn to edit\", \"get help\", and \"Start a new topic\"; there is also an \"Add topic\" link at the top. A guideline list names \"Assume good faith\", \"Be polite\", \"Be welcoming to newcomers\", \"Neutral point of view\", \"No original research\", \"Verifiability\". Discussion threads are sections with per-section \"edit\" links, comment counts (\"1 comment\", \"2 comments\", \"2 people in discussion\"), a \"Latest comment:\" line and a \"Reply\" button. An \"Archives\" box (links 1–6) has a search field and button \"Search archives\" and notes \"Auto-archiving period: 2 months\". The page also displays WikiProject assessment banners (e.g. \"B-Class article\", \"WikiProjects\") and an \"Edit source\" tab instead of the article's \"View source\".",
+      "evidence": [
+        {
+          "url": "https://en.wikipedia.org/wiki/Talk:Coffee",
+          "quote": "This is the talk page for discussing improvements to the Coffee article. This is not a forum for general discussion of the subject of the article."
+        },
+        {
+          "url": "https://en.wikipedia.org/wiki/Talk:Coffee",
+          "quote": "Add new text under old text."
+        },
+        {
+          "url": "https://en.wikipedia.org/wiki/Talk:Coffee",
+          "quote": "Auto-archiving period: 2 months"
+        }
+      ],
+      "scope": "page"
+    },
+    {
+      "topic": "Edit view on the Wikipedia:Sandbox page (action=edit) — what a logged-out editor sees there",
+      "text": "Opening the sandbox's edit view shows the heading \"Editing Wikipedia:Sandbox\" with namespaces \"Project page\"/\"Talk\" and views \"Read\"/\"Edit source\"/\"View history\". A group notice says: \"Welcome to the Wikipedia Sandbox! This page allows you to carry out experiments. Edit in the window below, and click the Publish changes button when finished. Content will not stay permanently; this page is automatically cleaned regularly.\" A page notice adds: \"This is a communal sandbox. Anything you write here may be overwritten, with no notice, by another editor.\" and \"Feel free to clear the sandbox manually and save the page.\" A logged-out editor is told \"You are not logged in. Once you make an edit, a temporary account\" ... \"will be assigned to you automatically and will expire within 90 days\", plus \"Content that violates any copyrights will be deleted. Encyclopedic content must be verifiable through citations to reliable sources.\" The editing toolbar has buttons \"Find and replace\", \"Preview\", \"Bold [⌘b]\", \"Italic [⌘i]\", \"Signature and timestamp\", \"Link\", \"Images and media\", \"Insert a template\", \"Reference\", \"Syntax\" (pressed), \"Advanced\", \"Special characters\", \"Help\", \"Cite\", and a character-insert palette (\"Sign your posts on talk pages\" ~~~~, \"Cite your sources\" <ref></ref>). Below the text box there is an \"Edit summary (Briefly describe your changes)\" field, the notice \"By publishing changes, you agree to the Terms of Use, and you irrevocably agree to release your contribution under the CC BY-SA 4.0 License and the GFDL\", an hCaptcha mention, and buttons \"Publish changes\", \"Show preview\", \"Show changes\", \"Cancel\". This describes the sandbox (a communal test page) only, not ordinary article edit views.",
+      "evidence": [
+        {
+          "url": "https://en.wikipedia.org/w/index.php?title=Wikipedia:Sandbox&action=edit",
+          "quote": "Welcome to the Wikipedia Sandbox! This page allows you to carry out experiments."
+        },
+        {
+          "url": "https://en.wikipedia.org/w/index.php?title=Wikipedia:Sandbox&action=edit",
+          "quote": "This is a communal sandbox. Anything you write here may be overwritten, with no notice, by another editor."
+        },
+        {
+          "url": "https://en.wikipedia.org/w/index.php?title=Wikipedia:Sandbox&action=edit",
+          "quote": "Once you make an edit, a temporary account"
+        }
+      ],
+      "scope": "page"
+    },
+    {
+      "topic": "Accounts on Wikipedia: logged-out notice on the edit page (sandbox view)",
+      "text": "On the Wikipedia Sandbox edit page, a logged-out visitor sees the bold notice \"You are not logged in.\" followed by: \"Once you make an edit, a temporary account, furnished only with a very basic level of privacy, will be assigned to you automatically and will expire within 90 days.\" It adds: \"If you log in or create an account, your edits will instead be attributed to a username, and you will be able to receive notifications about your edits for as long as you wish, among other benefits.\" Users are invited to \"log in\" or \"create an account\" and \"use your personal sandbox\" instead of the communal one. The page header's Personal tools list holds \"Donate\", \"Create account\" and \"Log in\". The same edit view notes \"Content that violates any copyrights will be deleted. Encyclopedic content must be verifiable through citations to reliable sources.\" (This is what the sandbox edit page shows; account signup pages themselves were not opened.)",
+      "evidence": [
+        {
+          "url": "https://en.wikipedia.org/w/index.php?title=Wikipedia:Sandbox&action=edit",
+          "quote": "You are not logged in."
+        },
+        {
+          "url": "https://en.wikipedia.org/w/index.php?title=Wikipedia:Sandbox&action=edit",
+          "quote": "will be assigned to you automatically and will expire within 90 days"
+        },
+        {
+          "url": "https://en.wikipedia.org/w/index.php?title=Wikipedia:Sandbox&action=edit",
+          "quote": "your edits will instead be attributed to a username"
+        }
+      ],
+      "scope": "page"
+    }
+  ],
+  "tasks": [
+    {
+      "title": "Find and open an article from the wikipedia.org front page (search with suggestions)",
+      "steps": [
+        "Open https://www.wikipedia.org. The page is the Wikipedia language portal: a heading 'Wikipedia The Free Encyclopedia', a 'Top languages' list of ten language links with article counts, and a 'Read Wikipedia in your language' button for the full list.",
+        "Use the search area labelled 'Search Wikipedia': there is a search box, a language combobox (English selected by default, ~70 options), and a 'Search' button.",
+        "Type a word in the search box. A dropdown of suggestions appears under the box; each entry shows a title (with the matching part in bold/emphasis) and a one-line description, e.g. Coffee — 'Brewed beverage', Coffeehouse — 'Establishment that serves coffee', Coffee preparation, Coffee filter, Coffee Lake, Coffee culture.",
+        "Click a suggestion to open that article, or press the 'Search' button to run the search instead.",
+        "The chosen article opens on en.wikipedia.org (e.g. https://en.wikipedia.org/wiki/Coffee) with the title as a level-1 heading and the line 'From Wikipedia, the free encyclopedia'."
+      ],
+      "status": "read",
+      "evidence": [
+        {
+          "url": "https://en.wikipedia.org/wiki/Coffee",
+          "quote": "Search Wikipedia"
+        },
+        {
+          "url": "https://www.wikipedia.org/",
+          "quote": "Brewed beverage"
+        },
+        {
+          "url": "https://www.wikipedia.org/",
+          "quote": "Establishment that serves coffee"
+        }
+      ],
+      "scope": "page"
+    },
+    {
+      "title": "Make a test edit in the Wikipedia:Sandbox (source editor): type, preview, publish",
+      "steps": [
+        "Open the sandbox in edit mode: https://en.wikipedia.org/w/index.php?title=Wikipedia:Sandbox&action=edit . The page is headed 'Editing Wikipedia:Sandbox' with namespace links 'Project page'/'Talk' and view links 'Read'/'Edit source'/'View history'. Its notice says: 'Welcome to the Wikipedia Sandbox! This page allows you to carry out experiments. Edit in the window below, and click the Publish changes button when finished.' A page notice warns: 'This is a communal sandbox. Anything you write here may be overwritten, with no notice, by another editor.'",
+        "Type your text into the large edit window (the source/wikitext editor: the 'Syntax' button is pressed, with the toolbar above offering Bold, Italic, Link, Reference, Insert a template, Cite and a 'Choose character subset' palette). Because 'You are not logged in.', the page says a 'temporary account' 'will be assigned to you automatically and will expire within 90 days' once you make an edit.",
+        "Optionally type a short note in the field labelled 'Edit summary (Briefly describe your changes)' (e.g. to say what you changed).",
+        "Optionally review before saving: click 'Show preview' to render the page, or 'Show changes' to see a diff of your edit; 'Cancel' abandons it.",
+        "Click 'Publish changes' to save. The page warns that 'By publishing changes, you agree to the Terms of Use' and that the contribution is released under the CC BY-SA 4.0 License and the GFDL; the form also mentions an hCaptcha check. Remember the sandbox content 'will not stay permanently; this page is automatically cleaned regularly.'"
+      ],
+      "status": "read",
+      "evidence": [
+        {
+          "url": "https://en.wikipedia.org/w/index.php?title=Wikipedia:Sandbox&action=edit",
+          "quote": "Welcome to the Wikipedia Sandbox! This page allows you to carry out experiments. Edit in the window below, and click the Publish changes button when finished."
+        },
+        {
+          "url": "https://en.wikipedia.org/w/index.php?title=Wikipedia:Sandbox&action=edit",
+          "quote": "Edit summary (Briefly describe your changes)"
+        },
+        {
+          "url": "https://en.wikipedia.org/w/index.php?title=Wikipedia:Sandbox&action=edit",
+          "quote": "By publishing changes, you agree to the Terms of Use"
+        }
+      ],
+      "scope": "page"
+    },
+    {
+      "title": "Discuss an article on its Talk page (Coffee example)",
+      "steps": [
+        "Open the article (e.g. https://en.wikipedia.org/wiki/Coffee) and click its 'Talk' tab; the tabs read 'Article' and 'Talk', and the talk page opened at https://en.wikipedia.org/wiki/Talk:Coffee with the heading 'Talk: Coffee'.",
+        "Read the purpose box at the top of the page before writing. On this page it says the page is for 'discussing improvements to the Coffee article' and that it is 'not a forum for general discussion of the subject of the article'.",
+        "Start your own thread: the page offers a 'Start a new topic' link, and the listed tips include 'Add new text under old text.' (the page also links 'Learn to edit', 'get help' and 'New to Wikipedia? Welcome!').",
+        "Follow the conventions named on the page: a guideline list showing 'Assume good faith', 'Be polite' and 'Be welcoming to newcomers', and a policy list showing 'Neutral point of view', 'No original research' and 'Verifiability'.",
+        "Watch the discussion in the page's threads and archive box (the page shows an 'Archives' list and a search for old threads)."
+      ],
+      "status": "read",
+      "evidence": [
+        {
+          "url": "https://en.wikipedia.org/wiki/Talk:Coffee",
+          "quote": "This is the talk page for discussing improvements to the Coffee article. This is not a forum for general discussion of the subject of the article."
+        },
+        {
+          "url": "https://en.wikipedia.org/wiki/Talk:Coffee",
+          "quote": "Add new text under old text."
+        },
+        {
+          "url": "https://en.wikipedia.org/wiki/Talk:Coffee",
+          "quote": "Assume good faith"
+        }
+      ],
+      "scope": "page"
+    },
+    {
+      "title": "Find an article from the wikipedia.org portal (choose a language, then search a title)",
+      "steps": [
+        "Open https://www.wikipedia.org. Its heading is 'Wikipedia The Free Encyclopedia', and a 'Top languages' navigation lists ten language links, each with an article count, e.g. 'English 7,275,000+ articles'.",
+        "Pick your language: click one of the top-language links directly, or click the button 'Read Wikipedia in your language' in the 'All languages' navigation to get the full list of languages.",
+        "To search instead of picking from the list, use the area labelled 'Search Wikipedia': a combobox next to the box chooses the language (English selected by default, with options such as Deutsch, Français, 日本語) and the 'Search' button next to the box runs the search for what you typed."
+      ],
+      "status": "read",
+      "evidence": [
+        {
+          "url": "https://www.wikipedia.org/",
+          "quote": "Read Wikipedia in your language"
+        },
+        {
+          "url": "https://www.wikipedia.org/",
+          "quote": "Top languages"
+        },
+        {
+          "url": "https://www.wikipedia.org/",
+          "quote": "Search Wikipedia"
+        }
+      ],
+      "scope": "page"
+    },
+    {
+      "title": "Read the Coffee article on English Wikipedia (header line, hatnote, Contents and Appearance panels)",
+      "steps": [
+        "Open the article page https://en.wikipedia.org/wiki/Coffee (reached from a search or a language link). On this page the title is followed by the line 'From Wikipedia, the free encyclopedia'.",
+        "Read the hatnote directly under the title: 'This article is about the beverage. For other uses, see' — it points to the separate Coffee (disambiguation) page, so pick the right page before reading on.",
+        "Use the left sidebar's 'Contents' block: it has a 'Hide Contents' control, so the section list can be collapsed or shown while you read.",
+        "Adjust how the page looks with the sidebar's 'Appearance' panel, which has its own 'Hide Appearance' control (text size, width and colour options)."
+      ],
+      "status": "read",
+      "evidence": [
+        {
+          "url": "https://en.wikipedia.org/wiki/Coffee",
+          "quote": "From Wikipedia, the free encyclopedia"
+        },
+        {
+          "url": "https://en.wikipedia.org/wiki/Coffee",
+          "quote": "This article is about the beverage. For other uses, see"
+        },
+        {
+          "url": "https://en.wikipedia.org/wiki/Coffee",
+          "quote": "Hide Contents"
+        }
+      ],
+      "scope": "page"
+    }
+  ],
+  "gaps": []
+}

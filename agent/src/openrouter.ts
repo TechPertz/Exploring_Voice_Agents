@@ -1,3 +1,6 @@
+import { basename } from 'node:path';
+import { recordSpend } from './spend.ts';
+
 export type ToolCall = { id: string; type: 'function'; function: { name: string; arguments: string } };
 export type Part = { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } };
 export type Message =
@@ -13,8 +16,9 @@ export async function chat(
   messages: Message[],
   maxPrice: { prompt: number; completion: number },
   tools?: Tool[],
+  extra?: object, // more body fields; a `provider` here replaces the default one
 ): Promise<{ message: Message; costUsd: number }> {
-  const body = JSON.stringify({ model, messages, tools, provider: { max_price: maxPrice, require_parameters: true } });
+  const body = JSON.stringify({ model, messages, tools, provider: { max_price: maxPrice, require_parameters: true }, ...extra });
   for (let attempt = 1; ; attempt++) {
     let res: Response;
     let text: string;
@@ -37,10 +41,14 @@ export async function chat(
       // Gateway error pages are not JSON; their text goes into the error below.
     }
     const message = data?.choices?.[0]?.message;
-    if (res.ok && (message?.content || message?.tool_calls?.length)) {
+    const answered = res.ok && (message?.content || message?.tool_calls?.length);
+    // An empty reply can be billed too, so it is logged like an answer.
+    if (answered || (res.ok && data?.usage)) {
       const { cost, prompt_tokens = 0, completion_tokens = 0 } = data.usage ?? {};
       const atCeiling = (prompt_tokens * maxPrice.prompt + completion_tokens * maxPrice.completion) / 1e6;
-      return { message, costUsd: cost ?? atCeiling };
+      const costUsd: number = cost ?? atCeiling;
+      recordSpend({ script: basename(process.argv[1] ?? ''), model, costUsd });
+      if (answered) return { message, costUsd };
     }
     // An OK status that gets here is an empty reply.
     const retryable = res.ok || res.status === 429 || res.status >= 500;

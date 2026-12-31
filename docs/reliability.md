@@ -7,7 +7,7 @@ Rule: use the SDK's built-in behavior where it exists, and spend our own code on
 
 | What breaks | Buyer experiences | Handled by | How we see it |
 |---|---|---|---|
-| LLM provider slow or down | silence after they speak | `llm.FallbackAdapter`: OpenAI → Google, 5 s per attempt (SDK default) | `error` log with `recoverable`, source |
+| LLM provider slow or down | silence after they speak | `callChain`: `llm.FallbackAdapter`, OpenRouter model → OpenRouter model. No first token in 2 s moves the turn to the fallback; a 4 s gap mid-reply cuts the reply off | `llm stall` log (mid-reply); `error` log with `recoverable`, source |
 | STT/TTS provider down | silence / no voice | LiveKit Inference gateway's default server-side fallback | `error` log; session closes after 3 unrecoverable errors (SDK default) |
 | Speech heard but STT returns nothing | agent ignores them | — (counted, so a broken STT shows up as a number, not a vibe) | `transcriptionTimeouts` in call summary |
 | "uh-huh" / cough while agent talks | agent stops mid-sentence | SDK default: adaptive interruption + backchannel suppression; resumes after a false interruption | `falseInterruptions` in summary |
@@ -22,7 +22,7 @@ Rule: use the SDK's built-in behavior where it exists, and spend our own code on
 ## Latency
 
 - **Budget:** River says "under 1s". We log every turn's end-to-end (user stopped speaking → agent audio starts, measured by the SDK) with its stage breakdown, and warn on any turn over 1500 ms so slow turns are findable, not averaged away.
-- **Already on:** preemptive generation (LLM starts on the final transcript before end-of-turn is decided), streaming TTS, fixed greeting via `say()`, non-reasoning LLM, ≤2-sentence replies.
+- **Already on:** preemptive generation (LLM and TTS start on the final transcript before end-of-turn is decided), VAD loaded before the call, streaming TTS, fixed greeting via `say()`, non-reasoning LLM, ≤2-sentence replies.
 - **Tune only against a baseline, one knob at a time:** endpointing `minDelay` (default 500 ms is the largest fixed cost) or `mode: 'dynamic'`; STT `deepgram/flux-general-en` (built-in end-of-turn); LLM choice; worker region next to the LiveKit Cloud region.
 
 ## Visibility

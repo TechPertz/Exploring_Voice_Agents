@@ -1,7 +1,12 @@
 import { EventEmitter } from 'node:events';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { type ChatMessage, Tagger, voice } from '@livekit/agents';
 import { SLOW_TURN_MS, observeCall, percentile, turnLatency } from './telemetry.ts';
+
+// Closing a call records what it spent: here to a throwaway ledger, never the real one.
+process.env.SPEND_LEDGER = join(tmpdir(), `zz-spend-telemetry-${process.pid}.jsonl`);
 
 const E = voice.AgentSessionEventTypes;
 const msg = (role: string, metrics: Record<string, number>, interrupted = false) =>

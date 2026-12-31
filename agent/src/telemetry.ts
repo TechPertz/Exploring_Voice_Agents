@@ -1,4 +1,6 @@
 import { type AgentHandoffItem, type AgentSessionUsage, type ChatMessage, type Tagger, voice } from '@livekit/agents';
+import { CALL_MAX_PRICE } from './models.ts';
+import { recordSpend } from './spend.ts';
 
 export type TurnLatency = { e2eMs: number; eouMs?: number; llmTtftMs?: number; ttsTtfbMs?: number };
 type LogFn = (obj: object, msg: string) => void;
@@ -86,5 +88,14 @@ export function observeCall(session: voice.AgentSession, logger: Logger, tagger:
       },
       'call summary',
     );
+    // The call's OpenRouter cost for the spend ledger. The SDK counts tokens and no cost, so it is the ceiling price.
+    const llmUsage = usage.flatMap((u) => (u.type === 'llm_usage' ? [u] : []));
+    if (llmUsage.length) {
+      const costUsd = llmUsage.reduce(
+        (sum, u) => sum + ((u.inputTokens ?? 0) * CALL_MAX_PRICE.prompt + (u.outputTokens ?? 0) * CALL_MAX_PRICE.completion) / 1e6,
+        0,
+      );
+      recordSpend({ script: 'main.ts', model: llmUsage.map((u) => u.model).join(', '), costUsd });
+    }
   });
 }

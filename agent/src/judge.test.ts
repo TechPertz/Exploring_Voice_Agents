@@ -1,6 +1,12 @@
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { answered, judge } from './judge.ts';
 import type { Message, chat } from './openrouter.ts';
+
+// What these tests spend is made up: it goes to a throwaway ledger, never the real one, and never runs out.
+process.env.SPEND_LEDGER = join(tmpdir(), `zz-spend-judge-${process.pid}.jsonl`);
+process.env.SPEND_CAP_USD = '1000';
 
 afterEach(() => {
   vi.unstubAllGlobals();
