@@ -1,0 +1,130 @@
+import { afterEach, describe, expect, test, vi } from 'vitest';
+import { judge } from './judge.ts';
+import type { Message, chat } from './openrouter.ts';
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+
+const NOTE = 'Replying to tickets: every plan can reply to a ticket by email.';
+// context is the page title plus the text around the quote on that page.
+const EVIDENCE = [
+  {
+    url: 'https://zorbdesk.example/help/replies',
+    quote: 'Reply to a ticket by email',
+    context: 'Replying - Zorbdesk Help. On the Wombat plan only. Reply to a ticket by email from your own inbox.',
+  },
+  {
+    url: 'https://zorbdesk.example/pricing',
+    quote: 'email replies are included',
+    context: 'Pricing - Zorbdesk. The Wombat plan costs more than Newt and email replies are included in it.',
+  },
+];
+
+const VERDICT = { verdict: 'ok', scope: 'page', reason: 'The quotes say the same as the note.' };
+
+// A stand-in for openrouter's chat: it records each request and answers with one assistant message.
+const fake = (content: string, costUsd = 0.00021) => {
+  const calls: { model: string; messages: Message[]; maxPrice: { prompt: number; completion: number } }[] = [];
+  const run: typeof chat = async (model, messages, maxPrice) => {
+    calls.push({ model, messages: structuredClone(messages), maxPrice });
+    return { message: { role: 'assistant', content }, costUsd };
+  };
+  return { calls, deps: { chat: run, model: 'fake/judge' } };
+};
+
+// All text the judge model is given, whichever messages it is split over.
+const textOf = (messages: Message[]) =>
+  messages
+    .flatMap((m) => (Array.isArray(m.content) ? m.content.map((p) => (p.type === 'text' ? p.text : '')) : [m.content ?? '']))
+    .join('\n');
+
+describe('the reply is parsed into verdict, scope, reason and costUsd', () => {
+  test.each([
+    ['ok', 'page', 'The note says only what the quote says.', 0.00021],
+    ['wider', 'product', 'The page limits this to the Wombat plan; the note says every plan.', 0.00034],
+    ['unsupported', 'kind of page', 'Neither quote mentions replying by phone.', 0],
+  ])('verdict %s with scope "%s"', async (verdict, scope, reason, costUsd) => {
+    const { calls, deps } = fake(JSON.stringify({ verdict, scope, reason }), costUsd);
+
+    const result = await judge(NOTE, EVIDENCE, deps);
+
+    expect(result).toEqual({ verdict, scope, reason, costUsd });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.model).toBe('fake/judge');
+    expect(calls[0]!.maxPrice).toEqual({ prompt: 0.2, completion: 1.0 });
+  });
+
+  // Without deps the real chat() is used, so only the network is replaced.
+  test.each([
+    ['anthropic/claude-haiku-5.5', undefined],
+    ['fake/other-judge', 'fake/other-judge'],
+  ])('without deps the model is %s when JUDGE_MODEL is %s', async (model, env) => {
+    vi.stubEnv('OPENROUTER_API_KEY', 'sk-or-test');
+    vi.stubEnv('JUDGE_MODEL', env);
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify(VERDICT) } }],
+        usage: { prompt_tokens: 900, completion_tokens: 60, total_tokens: 960, cost: 0.00012 },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    // A fresh import, so JUDGE_MODEL counts however the module reads it.
+    vi.resetModules();
+    const fresh = await import('./judge.ts');
+
+    const result = await fresh.judge(NOTE, EVIDENCE);
+
+    expect(result).toEqual({ ...VERDICT, costUsd: 0.00012 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [input, init] = fetchMock.mock.calls[0]!;
+    const body = (await new Request(input, init).json()) as { model: string; provider: { max_price: object } };
+    expect(body.model).toBe(model);
+    expect(body.provider.max_price).toEqual({ prompt: 0.2, completion: 1.0 });
+  });
+});
+
+// Seen live: the judge quotes a button name inside its reason without escaping it.
+test('a reason with unescaped double quotes is still read', async () => {
+  const content = '{"verdict": "wider", "scope": "page", "reason": "Nothing shows what happens after "Coffee" is typed."}';
+  const { deps } = fake(content);
+
+  const result = await judge(NOTE, EVIDENCE, deps);
+
+  expect(result).toMatchObject({ verdict: 'wider', scope: 'page', reason: 'Nothing shows what happens after "Coffee" is typed.' });
+});
+
+describe('a malformed reply throws', () => {
+  test.each([
+    ['prose instead of JSON', 'The note looks fine to me.'],
+    ['JSON cut short', '{"verdict":"ok","scope":"page","reas'],
+    ['a verdict that is not one of the three', JSON.stringify({ ...VERDICT, verdict: 'mostly ok' })],
+    ['a scope that is not one of the three', JSON.stringify({ ...VERDICT, scope: 'site' })],
+    ['no verdict', JSON.stringify({ scope: 'page', reason: 'Fine.' })],
+    ['no scope', JSON.stringify({ verdict: 'ok', reason: 'Fine.' })],
+    ['no reason', JSON.stringify({ verdict: 'ok', scope: 'page' })],
+    ['a bare string', '"ok"'],
+  ])('%s', async (_, content) => {
+    const { calls, deps } = fake(content);
+
+    await expect(judge(NOTE, EVIDENCE, deps)).rejects.toThrow();
+    expect(calls).toHaveLength(1);
+  });
+});
+
+describe('the url, quote and context of each piece of evidence are in the request', () => {
+  test('with two pieces of evidence, next to the note', async () => {
+    const { calls, deps } = fake(JSON.stringify(VERDICT));
+
+    await judge(NOTE, EVIDENCE, deps);
+
+    const text = textOf(calls[0]!.messages);
+    expect(text).toContain(NOTE);
+    for (const { url, quote, context } of EVIDENCE) {
+      expect(text).toContain(url);
+      expect(text).toContain(quote);
+      expect(text).toContain(context);
+    }
+  });
+});

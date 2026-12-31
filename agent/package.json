@@ -4,7 +4,11 @@
     "test": "vitest run",
     "dev": "node --env-file=.env.local src/main.ts dev",
     "start": "node --env-file=.env.local src/main.ts start",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "learn": "node --env-file=.env.local src/learn.ts",
+    "ask": "node --env-file=.env.local src/ask.ts",
+    "check:live": "node --env-file=.env.local src/live-check.ts",
+    "check:learn": "node --env-file=.env.local src/learn-check.ts"
   },
   "type": "module",
   "dependencies": {
@@ -14,6 +18,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
+    "playwright": "^1.66.1",
     "typescript": "^7.0.2",
     "vitest": "^4.1.12"
   },
