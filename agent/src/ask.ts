@@ -1,13 +1,11 @@
 import { loadMemory, type Memory } from './memory.ts';
+import { CALL_MAX_PRICE, CALL_MODEL } from './models.ts';
 import { type Message, chat } from './openrouter.ts';
 import { instructions } from './prompt.ts';
 
-const MODEL = 'openai/gpt-4.1-mini'; // the model that runs the call
-const MAX_PRICE = { prompt: 0.4, completion: 1.6 }; // dollars per million tokens
-
 export async function answer(memory: Memory, history: Message[], send: typeof chat = chat): Promise<string> {
   const messages: Message[] = [{ role: 'system', content: instructions(memory) }, ...history];
-  const { message } = await send(MODEL, messages, MAX_PRICE);
+  const { message } = await send(CALL_MODEL, messages, CALL_MAX_PRICE);
   return message.content as string;
 }
 

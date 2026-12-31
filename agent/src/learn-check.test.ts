@@ -14,7 +14,6 @@ vi.setConfig({ testTimeout: 60_000, hookTimeout: 30_000 });
 // asks a local server how each run went, and OpenRouter's address, for the same server playing both models.
 // The answering and the judging go through the real answer() and judge().
 const AGENT = new URL('../', import.meta.url);
-const CALL_MODEL = 'openai/gpt-4.1-mini';
 const JUDGE = 'anthropic/claude-haiku-5.5';
 
 const FAKE_LEARN = `
@@ -238,6 +237,7 @@ describe('each grading rule fails a memory that breaks it', () => {
   });
 
   test('both questions are answered from the learned memory and judged against a fixed rubric', async () => {
+    const { CALL_MODEL, CALL_MAX_PRICE } = await import('./models.ts');
     const result = await check(['1'], { learn: () => learned(good(1)) });
 
     expect(result.line(1)).toMatch(/\bPASS/);
@@ -246,6 +246,7 @@ describe('each grading rule fails a memory that breaks it', () => {
     expect(questions.filter(isAc3Question)).toHaveLength(1);
     for (const r of result.asked) {
       expect(r.model).toBe(CALL_MODEL);
+      expect(r.provider.max_price).toEqual(CALL_MAX_PRICE);
       expect(r.messages[0]).toEqual({ role: 'system', content: instructions(good(1)) });
     }
     const about = (answer: string) => result.judged.map(textOf).filter((t) => t.includes(answer));
