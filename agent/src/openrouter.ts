@@ -10,7 +10,7 @@ export type Message =
   | { role: 'tool'; tool_call_id: string; content: string };
 export type Tool = { type: 'function'; function: { name: string; description: string; parameters: object } };
 
-// For a request that sets no max_tokens. A guess: a longer reply can cost more than was held for it.
+// The max_tokens of a request that sets none, so a reply cannot run past what was held for it.
 const REPLY_TOKENS = 8000;
 // A screenshot is billed by its size in pixels, not by the length of its base64 text.
 const IMAGE_TOKENS = 2000;
@@ -26,7 +26,7 @@ export async function chat(
   // This model thinks at length unless told otherwise; `extra` can still say otherwise.
   const reasoning = model === 'openai/gpt-6-luna' ? { effort: 'low' } : undefined;
   const provider = { max_price: maxPrice, require_parameters: true };
-  const body = JSON.stringify({ model, messages, tools, provider, reasoning, ...extra });
+  const body = JSON.stringify({ model, messages, tools, provider, reasoning, max_tokens: REPLY_TOKENS, ...extra });
   // What one request can cost at the ceiling, at about 3 characters a token.
   let images = 0;
   const chars = body.replace(/data:image\/[^"]*/g, () => (images++, '')).length;

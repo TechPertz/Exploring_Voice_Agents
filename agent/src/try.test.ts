@@ -354,17 +354,18 @@ describe("a step reusing an action, naming a failed action, or with a quote not 
     expect(task).toEqual(readTask());
   });
 
+  // The page of /busy POSTs as it loads, and its button's own click handler POSTs too.
   test.each([
-    ['an open', 1],
-    ['a click that changes the page', 2],
-  ])('a step naming %s counts although a background POST was blocked', async (_, action) => {
+    ['an open counts although a background POST was blocked', 1, 'tried'],
+    ['a click that changes the page does not count when its own handler sends the POST', 2, 'read'],
+  ] as const)('a step naming %s', async (_, action, status) => {
     const model = script([open('/busy'), click('button "Show shelves"'), ...WALK(), done((r) => withStep(0, { action })(r))]);
 
     const { task } = await run(model);
 
     expect(browser.blocked()).toEqual([`POST ${at('/ping')}`, `POST ${at('/ping')}`]);
     expect(writes()).toEqual([]);
-    expect(task).toEqual(triedTask());
+    expect(task).toEqual(status === 'read' ? readTask() : triedTask());
   });
 
   test('a form submit that was blocked fails the click, even when the page changed', async () => {
@@ -421,7 +422,6 @@ describe("an action during which a write was blocked leaves the task 'read', alt
   test.each<[string, Turn[], number, string, string, number[]]>([
     ['a click', [open('/autosave'), click('button "Show shelves"')], 2, 'POST', '/shelves', [2, 5, 4]],
     ['typing', [open('/autosave'), type('textbox "Shelf name"', 'Gronk')], 2, 'PUT', '/shelf-name', [4, 2, 6]],
-    ['an open', [open('/counted')], 1, 'POST', '/count', [1, 4, 3]],
   ])('%s', async (_, first, number, method, path, actions) => {
     const model = script([...first, ...WALK(), done(naming(actions))]);
 
@@ -432,13 +432,53 @@ describe("an action during which a write was blocked leaves the task 'read', alt
     expect(task).toEqual(readTask());
   });
 
+  test('an open: a write on load does not fail it, and a step naming it counts', async () => {
+    const model = script([open('/counted'), ...WALK(), done(naming([1, 4, 3]))]);
+
+    const { task } = await run(model);
+
+    expect(browser.blocked()).toEqual([`POST ${at('/count')}`]);
+    expect(lastResult(model, 1)).toContain('Last result: done');
+    expect(writes()).toEqual([]);
+    expect(task).toEqual(triedTask());
+  });
+
   test('a write on load does not spoil the later actions, which write nothing', async () => {
     const model = script([open('/counted'), ...WALK(), done(naming([3, 4, 5]))]);
 
     const { task } = await run(model);
 
-    expect(lastResult(model, 1)).toContain(`failed: a write was blocked: POST ${at('/count')}`);
+    expect(lastResult(model, 1)).toContain('Last result: done');
     expect(task).toEqual(triedTask());
+  });
+
+  // No step names the blocked click, and every step names a clean action of its own.
+  test.each<[string, Turn[], number, string, number]>([
+    ['after the last cited step', [...WALK(), click('button "Go live"')], 5, '/publish', 1],
+    [
+      'between two cited steps',
+      [
+        open(),
+        click('link "Write a grumble"'),
+        open('/autosave'),
+        click('button "Show shelves"'),
+        open('/new'),
+        type('textbox "Grumble text"', 'The shelf wobbles'),
+        click('button "Preview grumble"'),
+      ],
+      4,
+      '/shelves',
+      2,
+    ],
+  ])('an uncited blocked click %s keeps the task read', async (_, turns, number, path, preview) => {
+    const model = script([...turns, done((r, m) => withStep(2, { action: nth(m, 'click', preview) })(r))]);
+
+    const { task } = await run(model);
+
+    expect(lastResult(model, number)).toContain(`failed: a write was blocked: POST ${at(path)}`);
+    expect(browser.blocked()).toEqual([`POST ${at(path)}`]);
+    expect(writes()).toEqual([]);
+    expect(task).toEqual(readTask());
   });
 });
 

@@ -64,8 +64,28 @@ export async function openBrowser(site: string) {
   const context = await browser.newContext({ serviceWorkers: 'block', acceptDownloads: false });
   await context.addInitScript(INIT);
   await context.routeWebSocket(/.*/, (ws) => ws.close());
-  const blocked: string[] = []; // writes stopped here, as 'POST https://...'
-  let stopped: string | undefined; // the first write blocked during the last action
+  // Writes stopped here, as 'POST https://...', each with the action it is charged to. A write made by a new page
+  // as it loads, or later, is that page's own (onLoad) and charged to nobody.
+  const blocked: { line: string; action: number; onLoad: boolean }[] = [];
+  let action = 0; // number of the latest open, click or type
+  let opening = false; // the latest action is an open, which is never charged
+  let arrived = false; // a new page has arrived since the latest action began
+  let leaving = ''; // the address that action started on
+  const read = (method: string) => ['GET', 'HEAD', 'OPTIONS'].includes(method);
+  // What an open leaves behind belongs to the action before it.
+  const stop = (method: string, url: string, onLoad: boolean) =>
+    blocked.push({ line: `${method} ${url}`, action: opening ? action - 1 : action, onLoad });
+  // context.route never sees what a page sends while it is being left (sendBeacon, keepalive fetch); this does.
+  // A write the route stops never gets here, so each one that does is a save made while leaving.
+  const cdp = await browser.newBrowserCDPSession();
+  cdp.on('Fetch.requestPaused', ({ requestId, request }) => {
+    const pass = read(request.method);
+    if (!pass) stop(request.method, request.url, false);
+    void cdp
+      .send(pass ? 'Fetch.continueRequest' : 'Fetch.failRequest', { requestId, errorReason: 'Aborted' })
+      .catch(() => {}); // the browser is closing
+  });
+  await cdp.send('Fetch.enable');
   await context.route('**/*', (route) => {
     const request = route.request();
     let top = request.isNavigationRequest();
@@ -74,10 +94,12 @@ export async function openBrowser(site: string) {
     } catch {
       // A new window's first request has no frame yet; it is a top-level one.
     }
-    const read = ['GET', 'HEAD', 'OPTIONS'].includes(request.method());
-    if (!read) blocked.push(`${request.method()} ${request.url()}`);
+    if (!read(request.method())) {
+      // shortcut: a site that sends no Referer can hide a save made while leaving.
+      stop(request.method(), request.url(), arrived && request.headers().referer !== leaving);
+    }
     // 'aborted' leaves the current page on screen instead of an error page.
-    return read && (!top || onSite(request.url())) ? route.continue() : route.abort('aborted');
+    return read(request.method()) && (!top || onSite(request.url())) ? route.continue() : route.abort('aborted');
   });
   const page = await context.newPage();
   context.on('page', (popup) => void popup.close().catch(() => {}));
@@ -93,6 +115,9 @@ export async function openBrowser(site: string) {
   page.on('response', (response) => {
     if (!isLoad(response.request()) || (response.status() >= 300 && response.status() < 400)) return;
     status = response.status();
+    arrived = true;
+    // Back on the same address, the Referer cannot tell the old page from the new one.
+    if (response.url() === leaving) leaving = '';
     loads++;
     if (status >= 400) failed++;
   });
@@ -139,15 +164,14 @@ export async function openBrowser(site: string) {
     return status >= 400 ? `HTTP ${status}: ${text}` : text;
   };
 
-  // Any write blocked during an action fails it, even if the screen changed: a script write can look like it worked.
-  const act = async (action: () => Promise<unknown>) => {
-    const writes = blocked.length;
-    stopped = undefined;
-    await action();
+  const act = async (run: () => Promise<unknown>, isOpen = false) => {
+    action++;
+    opening = isOpen;
+    arrived = false;
+    leaving = page.url().split('#')[0]!;
+    await run();
     await settle();
-    const text = await look();
-    stopped = blocked[writes];
-    return text;
+    return look();
   };
 
   return {
@@ -156,12 +180,15 @@ export async function openBrowser(site: string) {
     url: () => page.url(),
     title: () => page.title(),
     stats: () => ({ loads, failed }),
-    blocked: () => [...blocked],
-    stopped: () => stopped,
+    blocked: () => blocked.map((w) => w.line),
+    acted: () => action,
+    // The first blocked write that is that action's own. It fails the action even if the screen changed: a script
+    // write can look like it worked.
+    charged: (n = action) => blocked.find((w) => !w.onLoad && w.action === n)?.line,
     name: (ref: string) => label(snapshot, ref).replace(/^"(.*)"$/, '$1'),
     async open(url: string) {
       if (!onSite(url)) throw new Error(`refused: only http(s) pages of the product site can be opened, not ${url}`);
-      return act(() => page.goto(url));
+      return act(() => page.goto(url), true);
     },
     async click(ref: string) {
       const name = label(snapshot, ref);
@@ -170,12 +197,15 @@ export async function openBrowser(site: string) {
       const around = await target.evaluate(
         (el, controls) =>
           [el.closest(`${controls}, [onclick]`) ?? el, el.closest(controls) ?? el]
-            .flatMap((c: any) => [
-              c.innerText ?? c.textContent,
-              c.value,
-              c.getAttribute('title'),
-              ...[c, ...c.querySelectorAll('img, svg')].flatMap((i) => [i.getAttribute('aria-label'), i.getAttribute('alt')]),
-            ])
+            .flatMap((c: any) => {
+              const names = [
+                c.innerText ?? c.textContent,
+                c.value,
+                ...[c, ...c.querySelectorAll('img, svg')].flatMap((i) => [i.getAttribute('aria-label'), i.getAttribute('alt')]),
+              ];
+              // A tooltip is help text on a named control, and the name only on a control that has no other.
+              return names.some((n) => n?.trim()) ? names : [c.getAttribute('title')];
+            })
             .join('\n'),
         CONTROLS,
         { timeout: 5000 },

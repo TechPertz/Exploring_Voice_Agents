@@ -60,7 +60,7 @@ export async function tryTask(
 ): Promise<{ task: Memory['tasks'][number]; costUsd: number }> {
   const { browser, url, maxCost, maxMs } = deps;
   const log: string[] = [];
-  const worked = new Set<number>(); // numbers of the actions that did something
+  const worked = new Map<number, number>(); // logged actions that did something, each with its browser action number
   let views: Message[] = [];
   let costUsd = 0;
   let steps = 0;
@@ -90,6 +90,11 @@ export async function tryTask(
     const actions = new Set(result.steps.map((s) => s.action));
     if (actions.size !== result.steps.length || !result.steps.every((s) => worked.has(s.action!))) {
       return 'refused: every step needs its own action that worked';
+    }
+    // A blocked write anywhere from the first cited action on may be a step the result leaves out.
+    for (let n = Math.min(...result.steps.map((s) => worked.get(s.action!)!)); n <= browser.acted(); n++) {
+      const charged = browser.charged(n);
+      if (charged) return `refused: a write was blocked: ${charged}`;
     }
     const finalStep = stopped_before === null ? undefined : `click "${browser.name(stopped_before)}"`;
     const texts = result.steps.map((s) => s.text);
@@ -164,9 +169,9 @@ export async function tryTask(
           ? await run(tool as keyof typeof TOOLS, args)
           : `there is no tool ${tool}`;
       if (outcome === 'done' && ['open', 'click', 'type'].includes(tool)) {
-        const stopped = browser.stopped();
-        if (stopped) outcome = `failed: a write was blocked: ${stopped}`;
-        else worked.add(steps);
+        const charged = browser.charged();
+        if (charged) outcome = `failed: a write was blocked: ${charged}`;
+        else worked.set(steps, browser.acted());
       }
     } catch (err) {
       outcome = `failed: ${(err as Error).message.split('\n')[0]}`;

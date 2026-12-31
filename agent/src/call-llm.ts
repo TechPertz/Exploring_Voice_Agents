@@ -70,5 +70,11 @@ function guardStalls(client: openai.LLM): openai.LLM {
 
 // The call's model and its fallback: no first token in 2 s moves the turn on, and a reply that stops for 4 s is cut off.
 export function callChain(models: [string, string], sessionId?: string): llm.LLM {
-  return new llm.FallbackAdapter({ llms: models.map((model) => guardStalls(callLlm(model, sessionId))) });
+  const chain = new llm.FallbackAdapter({ llms: models.map((model) => guardStalls(callLlm(model, sessionId))) });
+  // The adapter passes on each model's metrics and then emits its own for the same tokens, so its own are dropped.
+  // The models' are the ones kept: they also count the adapter's recovery requests.
+  const emit = chain.emit.bind(chain);
+  chain.emit = (event, ...args) =>
+    !(event === 'metrics_collected' && (args[0] as { label?: string }).label === chain.label()) && emit(event, ...args);
+  return chain;
 }

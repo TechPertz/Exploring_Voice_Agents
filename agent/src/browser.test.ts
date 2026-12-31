@@ -84,6 +84,32 @@ const PAGES: Record<string, () => string> = {
   '/counted': () => `
     <h1>Counted desk</h1>
     <script>fetch('/count', {method: 'POST', body: 'x'}).catch(() => {})</script>`,
+  '/to-counted': () => `<a href="/counted">Counted desk</a>`,
+  // An autosave that waits: it writes well after the typing that caused it is over.
+  '/late-save': () => `
+    <h1>Slow shelf</h1>
+    <input aria-label="Shelf name" oninput="setTimeout(() => fetch('/shelf-name', {method: 'PUT', body: 'x'}).catch(() => {}), 3000)">
+    <a href="/pricing">Pricing</a>`,
+  // A draft saved as the page is left.
+  '/leave-draft': () => `
+    <h1>Draft desk</h1>
+    <input aria-label="Draft title">
+    <a href="/pricing">Pricing</a>
+    <script>addEventListener('beforeunload', () => navigator.sendBeacon('/draft', 'x'))</script>`,
+  // Saves sent once the page is being left, which the browser can send past the block.
+  '/leave-late': () => `
+    <h1>Late desk</h1>
+    <a href="/pricing">Pricing</a>
+    <script>addEventListener('pagehide', () => {
+      navigator.sendBeacon('/draft', 'x');
+      fetch('/draft-keepalive', { method: 'POST', body: 'x', keepalive: true }).catch(() => {});
+    })</script>`,
+  // Nothing here changes what is on screen: the button only reads, and the input has no handler.
+  '/inert': () => `
+    <h1>Still desk</h1>
+    <p>The shelf is closed.</p>
+    <button onclick="fetch('/clicked?b=inert')">Poke the shelf</button>
+    <input aria-label="Shelf name">`,
   '/actions': () => `
     <h1>Account</h1>
     ${FINAL_ACTIONS.map((name, i) => `<p><a href="/final?n=${i}">${name}</a></p>`).join('')}
@@ -486,6 +512,51 @@ describe('a click on an unnamed clickable box with a Delete image is refused', (
   });
 });
 
+// A tooltip (title) is help text on a control that has a name, and the name only on a control that has none.
+const HINT = 'title="Look it over before you publish"';
+const TIPPED = `style="cursor:pointer" onclick="fetch('/clicked?b=tip'); document.body.append('Draft shown.')"`;
+const NAMED = {
+  'its text': [`<button ${HINT} ${TIPPED}>Preview</button>`, 'button "Preview"'],
+  'its value': [`<input type="button" value="Preview" ${HINT} ${TIPPED}>`, 'button "Preview"'],
+  'its aria-label': [`<button aria-label="Preview" ${HINT} ${TIPPED}>${picture('')}</button>`, 'button "Preview"'],
+  "its image's alt": [`<button ${HINT} ${TIPPED}>${picture('alt="Preview"')}</button>`, '[cursor=pointer]'],
+} as const;
+// The second one's clicked part has no name in the snapshot, so only the tooltip around it says Delete.
+const UNNAMED = {
+  'an icon button': [`<button title="Delete" style="cursor:pointer" ${DONE}>${picture('')}</button>`, 'button "Delete"'],
+  'a part inside an icon button': [
+    `<button title="Delete" ${DONE}><span style="display:inline-block;width:40px;height:40px;cursor:pointer"></span></button>`,
+    '[cursor=pointer]',
+  ],
+} as const;
+Object.values(NAMED).forEach(([html], i) => (PAGES[`/named-tip-${i}`] = () => html));
+Object.values(UNNAMED).forEach(([html], i) => (PAGES[`/unnamed-tip-${i}`] = () => html));
+
+describe('a tooltip counts as a final action only when the control has no other name', () => {
+  test.each(Object.entries(NAMED).map(([name, [, label]], i) => [name, label, i] as const))(
+    "a tooltip saying 'publish' on a button named by %s does not refuse the click",
+    async (_name, label, i) => {
+      await browser.open(at(`/named-tip-${i}`));
+
+      expect(await browser.click(await ref(label))).toContain('Draft shown.');
+
+      await arrives('/clicked?b=tip');
+    },
+  );
+
+  test.each(Object.entries(UNNAMED).map(([name, [, label]], i) => [name, label, i] as const))(
+    "a tooltip saying 'Delete' on %s still refuses the click",
+    async (_name, label, i) => {
+      await browser.open(at(`/unnamed-tip-${i}`));
+
+      await expect(browser.click(await ref(label))).rejects.toThrow(/refus/i);
+      await settle();
+
+      expect(paths()).not.toContain('/clicked?b=final');
+    },
+  );
+});
+
 describe('a target=_blank link and a window.open link reach their on-site page', () => {
   test.each([
     'link "Pricing in a new tab"',
@@ -643,11 +714,11 @@ describe('an action during which a write is blocked fails, although the screen c
     const shown = await browser.click(await ref('button "Show shelves"'));
 
     expect(shown).toContain('Shelves are shown.');
-    expect(browser.stopped()).toBe(`POST ${at('/shelves')}`);
+    expect(browser.charged()).toBe(`POST ${at('/shelves')}`);
     expect(writes()).toEqual([]);
 
     await browser.click(await ref('link "Pricing"'));
-    expect(browser.stopped()).toBeUndefined();
+    expect(browser.charged()).toBeUndefined();
   });
 
   test('typing that writes by script', async () => {
@@ -656,16 +727,126 @@ describe('an action during which a write is blocked fails, although the screen c
     const shown = await browser.type(await ref('textbox "Shelf name"'), 'Gronk');
 
     expect(shown).toContain('Gronk');
-    expect(browser.stopped()).toBe(`PUT ${at('/shelf-name')}`);
+    expect(browser.charged()).toBe(`PUT ${at('/shelf-name')}`);
     expect(writes()).toEqual([]);
   });
 
-  test('opening a page that writes by script as it loads', async () => {
+  test('a write on load does not charge the open', async () => {
     const shown = await browser.open(at('/counted'));
 
     expect(shown).toContain('Counted desk');
-    expect(browser.stopped()).toBe(`POST ${at('/count')}`);
+    expect(browser.blocked()).toEqual([`POST ${at('/count')}`]);
+    expect(browser.charged()).toBeUndefined();
     expect(writes()).toEqual([]);
+  });
+
+  test('a write on load of the page a click led to does not charge the click', async () => {
+    await browser.open(at('/to-counted'));
+
+    const shown = await browser.click(await ref('link "Counted desk"'));
+
+    expect(shown).toContain('Counted desk');
+    expect(browser.blocked()).toEqual([`POST ${at('/count')}`]);
+    expect(browser.charged()).toBeUndefined();
+    expect(writes()).toEqual([]);
+  });
+});
+
+describe('a blocked write is charged to the action whose own it is', () => {
+  const blockedSoon = (line: string) => vi.waitFor(() => expect(browser.blocked()).toEqual([line]), { timeout: 8000 });
+
+  test('a late write is charged to the action before it', async () => {
+    const line = `PUT ${at('/shelf-name')}`;
+    await browser.open(at('/late-save'));
+    await browser.type(await ref('textbox "Shelf name"'), 'Gronk');
+    const typed = browser.acted();
+    expect(browser.blocked()).toEqual([]); // the save has not been sent yet
+
+    await blockedSoon(line);
+
+    expect(browser.charged()).toBe(line);
+    expect(browser.charged(typed)).toBe(line);
+
+    // The next action writes nothing, and the late save stays with the one that caused it.
+    await browser.click(await ref('link "Pricing"'));
+    expect(browser.acted()).toBeGreaterThan(typed);
+    expect(browser.charged()).toBeUndefined();
+    expect(browser.charged(typed)).toBe(line);
+    expect(writes()).toEqual([]);
+  });
+
+  test('a draft saved while leaving is charged: to the click that leaves', async () => {
+    const line = `POST ${at('/draft')}`;
+    await browser.open(at('/leave-draft'));
+
+    const shown = await browser.click(await ref('link "Pricing"'));
+    await blockedSoon(line);
+
+    expect(shown).toContain('The Quill plan is for three people.');
+    expect(browser.charged()).toBe(line);
+    expect(writes()).toEqual([]);
+  });
+
+  test('a draft saved while leaving is charged: one sent on pagehide never reaches the site', async () => {
+    await browser.open(at('/leave-late'));
+
+    await browser.click(await ref('link "Pricing"'));
+    await vi.waitFor(() => expect(browser.blocked().sort()).toEqual([`POST ${at('/draft')}`, `POST ${at('/draft-keepalive')}`]));
+
+    expect(browser.charged()).toBeDefined();
+    expect(writes()).toEqual([]);
+  });
+
+  test('a draft saved while leaving is charged: to the action before an open, not the open', async () => {
+    const line = `POST ${at('/draft')}`;
+    await browser.open(at('/leave-draft'));
+    await browser.type(await ref('textbox "Draft title"'), 'Gronk');
+    const typed = browser.acted();
+    expect(browser.charged(typed)).toBeUndefined();
+
+    const shown = await browser.open(at('/pricing'));
+    await blockedSoon(line);
+
+    expect(shown).toContain('The Quill plan is for three people.');
+    expect(browser.acted()).toBeGreaterThan(typed);
+    expect(browser.charged()).toBeUndefined();
+    expect(browser.charged(typed)).toBe(line);
+    expect(writes()).toEqual([]);
+  });
+
+  test('a write on load of the page an open led to is not charged to the action before it', async () => {
+    await browser.open(at('/form'));
+    await browser.type(await ref('textbox "Search help"'), 'Gronk');
+    const typed = browser.acted();
+
+    await browser.open(at('/counted'));
+
+    expect(browser.blocked()).toEqual([`POST ${at('/count')}`]);
+    expect(browser.charged(typed)).toBeUndefined();
+    expect(browser.charged()).toBeUndefined();
+  });
+});
+
+describe('a click after which the address and the page view are the same fails', () => {
+  test('a click that changes nothing fails: a button that only reads', async () => {
+    await browser.open(at('/inert'));
+
+    await expect(browser.click(await ref('button "Poke the shelf"'))).rejects.toThrow('nothing changed on the page');
+    // The click did happen: it is the page that did not change.
+    expect(paths()).toContain('/clicked?b=inert');
+  });
+
+  test('a click that changes nothing fails: plain text', async () => {
+    await browser.open(at('/inert'));
+
+    await expect(browser.click(await ref('The shelf is closed.'))).rejects.toThrow('nothing changed on the page');
+  });
+
+  test('a click that only moves focus fails', async () => {
+    await browser.open(at('/inert'));
+
+    await expect(browser.click(await ref('textbox "Shelf name"'))).rejects.toThrow('nothing changed on the page');
+    expect(await browser.look()).toMatch(/textbox "Shelf name" \[active\]/);
   });
 });
 

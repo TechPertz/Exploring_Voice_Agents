@@ -414,6 +414,38 @@ describe("the call's extra body goes into the request, and only when it is given
   });
 });
 
+// Without a limit of its own a reply could run past what was reserved for it.
+describe('a request with no max_tokens of its own sends 8000', () => {
+  test.each<[string, object | undefined]>([
+    ['with no extra body', undefined],
+    ['with an extra body that sets other fields only', { reasoning: { effort: 'none' } }],
+  ])('%s, on the retry too', async (_, extra) => {
+    reply(
+      () => fail(429, 'Rate limit exceeded'),
+      () => ok(),
+    );
+
+    await chat('fake/model', ASK, PRICE, undefined, extra);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect((await sent(0)).body.max_tokens).toBe(8000);
+    expect((await sent(1)).body.max_tokens).toBe(8000);
+  });
+
+  test('its own max_tokens still wins, and the next request without one is back to 8000', async () => {
+    reply(
+      () => ok(),
+      () => ok(),
+    );
+
+    await chat('fake/model', ASK, PRICE, undefined, { max_tokens: 300 });
+    await chat('fake/judge', ASK, PRICE);
+
+    expect((await sent(0)).body.max_tokens).toBe(300);
+    expect((await sent(1)).body.max_tokens).toBe(8000);
+  });
+});
+
 // AC19. The requests are about the size of a learning step late in a run: some 20,000 prompt tokens.
 describe('SPEND_CAP_USD holds when paid requests run in parallel', () => {
   const DOLLAR = { prompt: 1, completion: 1 }; // per million tokens

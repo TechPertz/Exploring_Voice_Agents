@@ -1696,10 +1696,10 @@ describe('every result ends with the status line and the wrap-up line appears at
   });
 
   // Request `i` is the last one under 80% of the limit and request `i + 1` the first one over it.
-  const expectWrapFrom = (model: ReturnType<typeof script>, i: number, browsed: number) => {
+  const expectWrapFrom = (model: ReturnType<typeof script>, i: number, browsed: number, next: number) => {
     expect(lines(model, i).at(-1)).toMatch(new RegExp(`^Step ${browsed} of 60 \\| saves \\d+ of 50 \\| .* characters$`));
     expect(lastResult(model, i)).not.toContain('Wrap up');
-    expect(lines(model, i + 1).slice(-2)).toEqual([expect.stringMatching(/^Step \d+ of 60 \| saves /), WRAP]);
+    expect(lines(model, i + 1).slice(-2)).toEqual([expect.stringMatching(new RegExp(`^Step ${next} of 60 \\| saves `)), WRAP]);
   };
 
   test('steps: from browsing step 48', async () => {
@@ -1707,7 +1707,7 @@ describe('every result ends with the status line and the wrap-up line appears at
 
     await run(model);
 
-    expectWrapFrom(model, 49, 47);
+    expectWrapFrom(model, 49, 47, 48);
     expect(counts(model, 50)).toEqual([48, 2]);
   });
 
@@ -1716,7 +1716,7 @@ describe('every result ends with the status line and the wrap-up line appears at
 
     await run(model);
 
-    expectWrapFrom(model, 39, 0);
+    expectWrapFrom(model, 39, 0, 0);
     expect(counts(model, 40)).toEqual([0, 40]);
   });
 
@@ -1726,7 +1726,7 @@ describe('every result ends with the status line and the wrap-up line appears at
 
     await run(model);
 
-    expectWrapFrom(model, 4, 2);
+    expectWrapFrom(model, 4, 2, 3);
   });
 
   test('time: from 12 minutes', async () => {
@@ -1735,7 +1735,7 @@ describe('every result ends with the status line and the wrap-up line appears at
 
     await run(model);
 
-    expectWrapFrom(model, 3, 1);
+    expectWrapFrom(model, 3, 1, 2);
   });
 
   test('notes: from 9,600 characters', async () => {
@@ -1743,7 +1743,7 @@ describe('every result ends with the status line and the wrap-up line appears at
 
     await run(model);
 
-    expectWrapFrom(model, 1, 0);
+    expectWrapFrom(model, 1, 0, 0);
   });
 });
 
